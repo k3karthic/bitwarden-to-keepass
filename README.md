@@ -1,7 +1,6 @@
 # Convert BitWarden Vault to KeePass Database (kdbx)
 
-Python script to convert a [BitWarden][1] Vault into a [KeePass][2] Database
-(kdbx).
+Python script to convert a [BitWarden][1] Vault into a [KeePass][2] Database (kdbx).
 
 ## Design
 
@@ -30,13 +29,17 @@ collision.
 ## Requirements
 
 Software required to run the script,
+
 * Python 3.10+
 * [BitWarden CLI][3]
 
 ## Installation
 
 Download all of the files from this repository using either of the methods below,
-1. Get a zip file of the latest release from the [GitHub Releases](https://github.com/k3karthic/bitwarden-to-keepass/releases) or [Codeberg Releases](https://github.com/k3karthic/bitwarden-to-keepass/releases) page.
+
+1. Get a zip file of the latest release from
+   the [GitHub Releases](https://github.com/k3karthic/bitwarden-to-keepass/releases)
+   or [Codeberg Releases](https://github.com/k3karthic/bitwarden-to-keepass/releases) page.
 2. Clone the repository using git.
 
 Open a terminal and navigate to the folder with the downloaded files.
@@ -47,16 +50,16 @@ any conflicts with other applications named `convert.py`, the script is named
 
 1. Install the script (including dependencies) to ~/.local/bin/bw2kp:
    (RECOMMENDED)
-   
+
 ```
     $ pip install --user .
     $ bw2kp -o bitwarden.kdbx
 ```   
-   
+
 OR
 
 2. Install into a venv:
-   
+
 ```
     $ python -m venv .venv
     $ source .venv/bin/activate
@@ -79,7 +82,9 @@ OR
 ```
    $ bw2kp [-h] [-i INPUT FILE] [-r] -o OUTPUT FILE
 ```
+
 OR (if not installed as tool but run from the bitwarden_to_keepass directory)
+
 ```
    $ convert.py [-h] [-i INPUT FILE] [-r] -o OUTPUT FILE
 ```
@@ -88,12 +93,12 @@ OR (if not installed as tool but run from the bitwarden_to_keepass directory)
 
 * `-i --input` input filename (unencrypted JSON) (optional)
 * `-o --output` output kdbx filename
-* `-r --replace` don't ask before replacing output file if it exists
+* `-r --replace` don't ask before replacing output file if it exists (defaults to `False`)
 * `-j --json` export vault as an unencrypted JSON
 * `-s --sync` sync bitwarden vault before starting the export
 
 You need to provide your password only once at the start. The password for the
-Keepass database will be the same as your Bitwarden password.
+Keepass database will be the same as your Bitwarden password, if not overridden with `KP_PASSWORD`.
 
 ![screenshot of run](assets/screenshot.png)
 
@@ -101,11 +106,25 @@ Keepass database will be the same as your Bitwarden password.
 
 ### Non-Interactive
 
-The BitWarden password can be set in the environment variable `BITWARDEN_PASS`.
-This allows the script to run without requiring user input (assuming 2FA is not
-enabled on the accout).
+The BitWarden password can be set in `BITWARDEN_PASS` or `BW_PASSWORD`.
+Set one of them. If both are set, they must match. If `BW_EMAIL` is set and
+neither password variable is set, the script exits instead of prompting.
+If `BW_EMAIL` is also set and the CLI is logged out, the script runs `bw login`. A failed login exits.
+The script then runs `bw unlock --passwordenv BW_PASSWORD`. Without `BW_EMAIL`,
+it only unlocks with the password provided.
 
-    $ BITWARDEN_PASS="<password>" bw2kp -o <path to output kdbx>
+```
+$ BITWARDEN_PASS="<password>" bw2kp -o <path to output kdbx>
+```
+
+or
+
+```
+$ BW_PASSWORD="<password>" BW_EMAIL="email@example.com" bw2kp -s -r=True -o <path to output kdbx>
+```
+
+**Note:** `-r=False` still means that replace will happen as `bool("false") is True`,
+omit if you don't want to replace the output file.
 
 ### Local File
 
@@ -113,7 +132,6 @@ You can use a local json export (unencrypted) of the BitWarden vault.
 [Instructions for exporting a vault][7].
 
     $ bw2kp -i <path to vault json> -o <path to output kdbx>
-
 
 ## Testing
 
