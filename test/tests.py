@@ -78,7 +78,9 @@ class InteractiveTest(unittest.TestCase):
     """Test if convert.py can handle password submitted from stdin"""
 
     def setUp(self):
-        del os.environ["BITWARDEN_PASS"]
+        os.environ.pop("BITWARDEN_PASS", None)
+        os.environ.pop("BW_PASSWORD", None)
+        os.environ.pop("BW_EMAIL", None)
 
         _, output = tempfile.mkstemp()
         self.output = output
@@ -101,10 +103,44 @@ class InteractiveTest(unittest.TestCase):
             os.unlink(self.output)
 
 
+class KpPasswordTest(unittest.TestCase):
+    """Test if convert.py encrypts the database with KP_PASSWORD when it is set"""
+
+    def setUp(self):
+        os.environ.pop("BW_PASSWORD", None)
+        os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
+        os.environ["KP_PASSWORD"] = "654321"
+
+        _, output = tempfile.mkstemp()
+        self.output = output
+
+    def test_convert(self):
+        """Entrypoint for test case"""
+
+        input_file = os.path.join(os.path.dirname(__file__), "resources", "test.json")
+
+        convert.convert(
+            {"sync": False, "input": input_file, "output": self.output, "json": ""}
+        )
+
+        kpo = pykeepass.PyKeePass(self.output, password="654321")
+        pass1 = kpo.find_entries(title="pass1", first=True)
+        self.assertIsNotNone(pass1)
+
+        with self.assertRaises(Exception):
+            pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+
+    def tearDown(self):
+        os.environ.pop("KP_PASSWORD", None)
+        if os.path.exists(self.output):
+            os.unlink(self.output)
+
+
 class NonInteractiveTest(unittest.TestCase):
     """Test if convert.py can handle password defined in the BITWARDEN_PASS environment variable"""
 
     def setUp(self):
+        os.environ.pop("BW_PASSWORD", None)
         os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
 
         _, output = tempfile.mkstemp()
@@ -130,6 +166,7 @@ class StdinTest(unittest.TestCase):
     """Test if convert.py can handle json from stdin"""
 
     def setUp(self):
+        os.environ.pop("BW_PASSWORD", None)
         os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
 
         _, output = tempfile.mkstemp()
@@ -158,6 +195,7 @@ class StdinSyncFailTest(unittest.TestCase):
     """Test that using --sync with stdin input fails"""
 
     def setUp(self):
+        os.environ.pop("BW_PASSWORD", None)
         os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
         _, self.output = tempfile.mkstemp()
 
@@ -177,6 +215,7 @@ class DuplicateTest(unittest.TestCase):
     """Test if convert.py can handle multiple entries with the same title and username"""
 
     def setUp(self):
+        os.environ.pop("BW_PASSWORD", None)
         os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
 
         _, output = tempfile.mkstemp()
@@ -220,6 +259,7 @@ class ExportTest(unittest.TestCase):
     """Test if convert.py can handle password submitted from stdin"""
 
     def setUp(self):
+        os.environ.pop("BW_PASSWORD", None)
         os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
 
         _, output = tempfile.mkstemp()
@@ -274,6 +314,7 @@ class NoFolderTest(unittest.TestCase):
     """Test if convert.py can handle vault with no folders"""
 
     def setUp(self):
+        os.environ.pop("BW_PASSWORD", None)
         os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
 
         _, output = tempfile.mkstemp()
@@ -309,6 +350,7 @@ class PasskeyTest(unittest.TestCase):
     """Test if Bitwarden passkeys are imported as KeePassXC attributes"""
 
     def setUp(self):
+        os.environ.pop("BW_PASSWORD", None)
         os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
 
         _, output = tempfile.mkstemp()
@@ -521,6 +563,7 @@ class PatchTest(unittest.TestCase):
     """Test if convert.py can handle patching a database"""
 
     def setUp(self):
+        os.environ.pop("BW_PASSWORD", None)
         os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
         os.environ["PATCH_PASS"] = __MASTER_PASS__
 

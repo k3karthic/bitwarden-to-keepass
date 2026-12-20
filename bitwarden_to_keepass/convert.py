@@ -40,15 +40,74 @@ class BitWarden:
         if self.vault is None:
             self.env["BW_PASSWORD"] = self.password
 
-    def unlock_and_get_session(self):
-        """Unlock the vault and export the session key to the environment."""
+    def login(self, email):
+        """Log in with BW_EMAIL when the CLI is logged out."""
         try:
-            run_out = subprocess.run(
-                ["bw", "unlock", "--passwordenv", "BW_PASSWORD", "--raw"],
+            status_out = subprocess.run(
+                ["bw", "status", "--raw", "--nointeraction"],
                 capture_output=True,
                 check=True,
                 text=True,
                 env=self.env,
+                stdin=subprocess.DEVNULL,
+            )
+        except (subprocess.CalledProcessError, FileNotFoundError) as e:
+            print("Failed to read Bitwarden CLI status.", file=sys.stderr)
+            if hasattr(e, "stderr") and e.stderr:
+                print(f"Error from bw: {e.stderr.strip()}", file=sys.stderr)
+            sys.exit(1)
+
+        try:
+            status = json.loads(status_out.stdout).get("status")
+        except json.decoder.JSONDecodeError:
+            print("Failed to parse Bitwarden CLI status.", file=sys.stderr)
+            print(f"Received: {status_out.stdout}", file=sys.stderr)
+            sys.exit(1)
+
+        if status != "unauthenticated":
+            return
+
+        print("Logging in...")
+        try:
+            subprocess.run(
+                [
+                    "bw",
+                    "login",
+                    email,
+                    "--passwordenv",
+                    "BW_PASSWORD",
+                    "--raw",
+                    "--nointeraction",
+                ],
+                capture_output=True,
+                check=True,
+                text=True,
+                env=self.env,
+                stdin=subprocess.DEVNULL,
+            )
+        except (subprocess.CalledProcessError, FileNotFoundError) as e:
+            print("Failed to log in to Bitwarden.", file=sys.stderr)
+            if hasattr(e, "stderr") and e.stderr:
+                print(f"Error from bw: {e.stderr.strip()}", file=sys.stderr)
+            sys.exit(1)
+
+    def unlock_and_get_session(self):
+        """Unlock the vault and export the session key to the environment."""
+        try:
+            run_out = subprocess.run(
+                [
+                    "bw",
+                    "unlock",
+                    "--passwordenv",
+                    "BW_PASSWORD",
+                    "--raw",
+                    "--nointeraction",
+                ],
+                capture_output=True,
+                check=True,
+                text=True,
+                env=self.env,
+                stdin=subprocess.DEVNULL,
             )
             session_key = run_out.stdout.strip()
             if not session_key:
@@ -588,17 +647,55 @@ def convert(params):
         print("Cannot use --sync with stdin input.", file=sys.stderr)
         sys.exit(1)
 
-    if "BITWARDEN_PASS" in os.environ:
-        password = os.environ["BITWARDEN_PASS"]
+    password_from_env = False
+    bitwarden_pass = (
+        os.environ["BITWARDEN_PASS"] if "BITWARDEN_PASS" in os.environ else None
+    )
+    bw_password = os.environ["BW_PASSWORD"] if "BW_PASSWORD" in os.environ else None
+    if bitwarden_pass is not None and bw_password is not None:
+        if bitwarden_pass != bw_password:
+            print(
+                "BITWARDEN_PASS and BW_PASSWORD are both set and differ.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        password = bitwarden_pass
+        password_from_env = True
+    elif bitwarden_pass is not None:
+        password = bitwarden_pass
+        password_from_env = True
+    elif bw_password is not None:
+        password = bw_password
+        password_from_env = True
+    elif os.environ.get("BW_EMAIL"):
+        print(
+            "Set BITWARDEN_PASS or BW_PASSWORD to log in with BW_EMAIL.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     else:
-        password = getpass.getpass("Master Password: ")
+        try:
+            password = getpass.getpass("Master Password: ")
+        except EOFError:
+            print(
+                "No master password. Set BITWARDEN_PASS or BW_PASSWORD.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    kp_password = password
+    if os.environ.get("KP_PASSWORD"):
+        kp_password = os.environ["KP_PASSWORD"]
 
     print("")
 
-    kp_db = KeePassConvert(params["output"], password)
+    kp_db = KeePassConvert(params["output"], kp_password)
     bw_vault = BitWarden(parse_input_json(params["input"]) or None, password)
 
     if params.get("input") is None:
+        email = os.environ.get("BW_EMAIL")
+        if email and password_from_env:
+            bw_vault.login(email)
         print("Unlocking vault...")
         bw_vault.unlock_and_get_session()
 
