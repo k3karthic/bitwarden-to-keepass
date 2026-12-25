@@ -51,7 +51,7 @@ wheels = [
 
 [[package]]
 name = "bitwarden-to-keepass"
-version = "1.0.10"
+version = "1.1.1"
 source = { virtual = "." }
 dependencies = [
     { name = "lxml" },

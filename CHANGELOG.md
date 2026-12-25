@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-26
+### Added
+- Support noninteractive Bitwarden login with `BW_EMAIL` and `BW_PASSWORD`.
+- Allow setting a separate KeePass database password with `KP_PASSWORD`.
+
 ## [1.0.10] - 2026-10-13
 ### Fixed
 - Ignore `b64:` and `b64.` prefixes when decoding passkey values.
