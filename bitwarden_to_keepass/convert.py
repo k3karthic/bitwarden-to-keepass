@@ -190,7 +190,7 @@ class BitWarden:
         """Read attachment names for one exact item using an existing CLI session."""
         try:
             result = subprocess.run(
-                ["bw", "get", "item", item_id, "--raw", "--nointeraction"],
+                ["bw", "get", "item", item_id, "--nointeraction"],
                 capture_output=True,
                 check=True,
                 text=True,
@@ -215,7 +215,20 @@ class BitWarden:
                     return None
                 names.append(attachment["fileName"])
             return Counter(names)
-        except (FileNotFoundError, subprocess.CalledProcessError, json.JSONDecodeError):
+        except (
+            FileNotFoundError,
+            subprocess.CalledProcessError,
+            json.JSONDecodeError,
+        ) as err:
+            detail = type(err).__name__
+            if isinstance(err, subprocess.CalledProcessError):
+                detail += f" (exit status {err.returncode})"
+            elif isinstance(err, json.JSONDecodeError):
+                detail += f" (line {err.lineno}, column {err.colno})"
+            print(
+                f"Failed to read attachment metadata for item {item_id!r}: {detail}",
+                file=sys.stderr,
+            )
             return None
 
     def export_zip(self, output):
@@ -229,7 +242,6 @@ class BitWarden:
                     "zip",
                     "--output",
                     output,
-                    "--raw",
                     "--nointeraction",
                 ],
                 capture_output=True,
@@ -267,7 +279,6 @@ class KeePassConvert:
     PASSKEY_USERNAME = "KPEX_PASSKEY_USERNAME"
     PASSKEY_USER_HANDLE = "KPEX_PASSKEY_USER_HANDLE"
     PASSKEY_METADATA_PREFIX = "BITWARDEN_PASSKEY_"
-    PASSWORD_HISTORY_METADATA = "BITWARDEN_PASSWORD_HISTORY_METADATA"
     ITEM_TIMESTAMPS = "BITWARDEN_ITEM_TIMESTAMPS"
     PASSWORD_HISTORY_UNIMPORTED = "BITWARDEN_PASSWORD_HISTORY_UNIMPORTED"
 
@@ -459,10 +470,12 @@ class KeePassConvert:
         )
         for key, value in passkey.items():
             if key not in converted_keys:
-                entry.set_custom_property(
+                cls.__set_property(
+                    entry,
                     cls.PASSKEY_METADATA_PREFIX + key,
-                    json.dumps(value, ensure_ascii=False),
+                    value,
                     protect=True,
+                    encode_json=True,
                 )
 
         if not complete:
@@ -476,19 +489,21 @@ class KeePassConvert:
         )
         user_handle = passkey.get("userHandle") or ""
 
-        entry.set_custom_property(cls.PASSKEY_USERNAME, username)
-        entry.set_custom_property(
+        cls.__set_property(entry, cls.PASSKEY_USERNAME, username)
+        cls.__set_property(
+            entry,
             cls.PASSKEY_CREDENTIAL_ID,
             cls.__bitwarden_credential_id_to_kp(credential_id),
             protect=True,
         )
-        entry.set_custom_property(
+        cls.__set_property(
+            entry,
             cls.PASSKEY_PRIVATE_KEY_PEM,
             cls.__bitwarden_key_to_pem(key_value),
             protect=True,
         )
-        entry.set_custom_property(cls.PASSKEY_RELYING_PARTY, rp_id)
-        entry.set_custom_property(cls.PASSKEY_USER_HANDLE, user_handle, protect=True)
+        cls.__set_property(entry, cls.PASSKEY_RELYING_PARTY, rp_id)
+        cls.__set_property(entry, cls.PASSKEY_USER_HANDLE, user_handle, protect=True)
 
         tags = list(entry.tags or [])
         if cls.PASSKEY_TAG not in tags:
@@ -521,15 +536,29 @@ class KeePassConvert:
         return entry
 
     @staticmethod
-    def __set_preserved_property(entry, name, value):
-        base_name = name
-        suffix = 1
-        while name in entry.custom_properties:
-            name = f"{base_name} ({suffix})"
-            suffix += 1
-        entry.set_custom_property(
-            name, json.dumps(value, ensure_ascii=False), protect=True
-        )
+    def __set_property(
+        entry,
+        name,
+        value,
+        *,
+        collision="overwrite",
+        encode_json=False,
+        protect=False,
+        avoid_reserved=False,
+    ):
+        if collision == "suffix":
+            base_name = name
+            suffix = 1
+            while (avoid_reserved and name in reserved_keys) or (
+                name in entry.custom_properties
+            ):
+                name = f"{base_name} ({suffix})"
+                suffix += 1
+        elif collision != "overwrite":
+            raise ValueError(f"Unknown property collision policy: {collision}")
+        if encode_json:
+            value = json.dumps(value, ensure_ascii=False)
+        entry.set_custom_property(name, value, protect=protect)
 
     @classmethod
     def __apply_item_timestamps(cls, entry, item, warnings):
@@ -552,7 +581,15 @@ class KeePassConvert:
                     "but could not be imported into KeePass timestamps."
                 )
         if original_dates:
-            cls.__set_preserved_property(entry, cls.ITEM_TIMESTAMPS, original_dates)
+            # KDBX 4 loses fractional seconds and offsets; retain originals, even if invalid.
+            cls.__set_property(
+                entry,
+                cls.ITEM_TIMESTAMPS,
+                original_dates,
+                collision="suffix",
+                encode_json=True,
+                protect=True,
+            )
 
     @classmethod
     def __apply_password_history(cls, entry, item, warnings):
@@ -585,18 +622,18 @@ class KeePassConvert:
             entry.save_history()
             snapshot = entry.history[-1]
             snapshot.password = record["password"]
-            cls.__set_preserved_property(
-                snapshot,
-                cls.PASSWORD_HISTORY_METADATA,
-                {key: value for key, value in record.items() if key != "password"},
-            )
             snapshot.ctime = min(entry.ctime, timestamp) if entry.ctime else timestamp
             snapshot.atime = timestamp
             snapshot.mtime = timestamp
 
         if unimported or not isinstance(history, list):
-            cls.__set_preserved_property(
-                entry, cls.PASSWORD_HISTORY_UNIMPORTED, unimported
+            cls.__set_property(
+                entry,
+                cls.PASSWORD_HISTORY_UNIMPORTED,
+                unimported,
+                collision="suffix",
+                encode_json=True,
+                protect=True,
             )
             warnings.add(
                 "Some password history records were preserved as data "
@@ -710,20 +747,17 @@ class KeePassConvert:
                 not isinstance(attachment_metadata, (str, list, dict))
                 or attachment_metadata
             ):
-                entry.set_custom_property(
+                self.__set_property(
+                    entry,
                     self.ATTACHMENT_METADATA,
-                    json.dumps(attachment_metadata, ensure_ascii=False),
+                    attachment_metadata,
                     protect=True,
+                    encode_json=True,
                 )
 
             for field in item.get("fields") or []:
                 field_type = field.get("type", 0)
                 name = field.get("name") or "Unnamed field"
-                base_name = name
-                suffix = 1
-                while name in reserved_keys or name in entry.custom_properties:
-                    name = f"{base_name} ({suffix})"
-                    suffix += 1
                 value = field.get("value")
                 if field_type == 3:
                     linked_id = field.get("linkedId")
@@ -734,19 +768,30 @@ class KeePassConvert:
                         link_data["target"] = "password"
                     if value is not None:
                         link_data["value"] = value
-                    value = json.dumps(link_data, ensure_ascii=False)
+                    value = link_data
                     warnings.add(
                         "Linked custom fields were stored as data, not live links."
                     )
                 elif field_type not in (0, 1, 2):
                     warnings.add("Unknown custom field types may not be preserved.")
-                if value is None:
-                    value = ""
-                elif not isinstance(value, str):
-                    value = (
-                        str(value).lower() if isinstance(value, bool) else str(value)
-                    )
-                entry.set_custom_property(name, value, protect=field_type not in (0, 2))
+                if field_type != 3:
+                    if value is None:
+                        value = ""
+                    elif not isinstance(value, str):
+                        value = (
+                            str(value).lower()
+                            if isinstance(value, bool)
+                            else str(value)
+                        )
+                self.__set_property(
+                    entry,
+                    name,
+                    value,
+                    collision="suffix",
+                    encode_json=field_type == 3,
+                    protect=field_type not in (0, 2),
+                    avoid_reserved=True,
+                )
 
             for archive_path, info, filename in attachments.get(item_index, []):
                 with zipfile.ZipFile(archive_path) as archive:
@@ -826,7 +871,8 @@ class KeePassConvert:
             )
 
             for prop_key, prop_value in entry.custom_properties.items():
-                added_entry.set_custom_property(
+                self.__set_property(
+                    added_entry,
                     prop_key,
                     prop_value,
                     protect=entry.is_custom_property_protected(prop_key),

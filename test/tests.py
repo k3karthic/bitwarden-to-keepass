@@ -662,21 +662,8 @@ class PasswordHistoryTest(unittest.TestCase):
             entry.history[1].mtime,
             datetime(2024, 6, 2, 10, 30, 45, tzinfo=timezone.utc),
         )
-        metadata = entry.history[0].get_custom_property(
-            "BITWARDEN_PASSWORD_HISTORY_METADATA"
-        )
-        assert metadata is not None
-        self.assertEqual(
-            json.loads(metadata),
-            {
-                "lastUsedDate": "2023-01-02T03:04:05.678+02:00",
-                "additional": {"reason": "rotation"},
-            },
-        )
-        self.assertTrue(
-            entry.history[0].is_custom_property_protected(
-                "BITWARDEN_PASSWORD_HISTORY_METADATA"
-            )
+        self.assertIsNone(
+            entry.history[0].get_custom_property("BITWARDEN_PASSWORD_HISTORY_METADATA")
         )
 
     def test_invalid_history_is_preserved_and_warned(self):
@@ -1008,6 +995,49 @@ class FieldsAndAttachmentsTest(unittest.TestCase):
                 self.assertEqual(entry.get_custom_property("Password (1)"), "custom")
                 self.assertEqual(entry.password, "password")
 
+    def test_preserved_property_collisions_and_unknown_field_values(self):
+        item = self.vault["items"][0]
+        item["creationDate"] = "2024-01-01T00:00:00Z"
+        item["passwordHistory"] = [{"password": "unimportable"}]
+        item["fields"].extend(
+            [
+                {"name": "BITWARDEN_ITEM_TIMESTAMPS", "value": "custom date"},
+                {"name": "BITWARDEN_ITEM_TIMESTAMPS (1)", "value": "other date"},
+                {"name": "BITWARDEN_PASSWORD_HISTORY_UNIMPORTED", "value": "custom"},
+                {"name": "unknown", "type": 99, "value": False},
+            ]
+        )
+        status, warning = self.run_convert(self.write_json())
+        self.assertEqual(status, 2)
+        self.assertIn("Unknown custom field types", warning)
+        entry = self.entry()
+        self.assertEqual(entry.get_custom_property("unknown"), "false")
+        self.assertTrue(entry.is_custom_property_protected("unknown"))
+        self.assertEqual(
+            entry.get_custom_property("BITWARDEN_ITEM_TIMESTAMPS"), "custom date"
+        )
+        for name, expected in (
+            (
+                "BITWARDEN_ITEM_TIMESTAMPS (2)",
+                {"creationDate": "2024-01-01T00:00:00Z"},
+            ),
+            ("BITWARDEN_PASSWORD_HISTORY_UNIMPORTED (1)", item["passwordHistory"]),
+        ):
+            value = entry.get_custom_property(name)
+            assert value is not None
+            self.assertEqual(json.loads(value), expected)
+            self.assertTrue(entry.is_custom_property_protected(name))
+
+    def test_property_overwrite_preserves_requested_encoding_and_protection(self):
+        db = pykeepass.create_database(self.output, password=__MASTER_PASS__)
+        entry = db.add_entry(db.root_group, "entry", "", "")
+        write = getattr(convert.KeePassConvert, "_KeePassConvert__set_property")
+        write(entry, "property", "old", protect=True)
+        write(entry, "property", {"value": "é"}, encode_json=True, protect=False)
+        self.assertEqual(entry.get_custom_property("property"), '{"value": "é"}')
+        self.assertFalse(entry.is_custom_property_protected("property"))
+        self.assertNotIn("property (1)", entry.custom_properties)
+
     def test_attachment_opt_in(self):
         path = self.write_zip({"attachments/example/test.bin": b"attachment data"})
         status, warning = self.run_convert(path)
@@ -1212,6 +1242,7 @@ class FieldsAndAttachmentsTest(unittest.TestCase):
             self.assertEqual(kwargs["env"]["BW_SESSION"], "session")
             item_id = command[3]
             self.assertEqual(command[:3], ["bw", "get", "item"])
+            self.assertNotIn("--raw", command)
             return subprocess.CompletedProcess(
                 command,
                 0,
@@ -1291,6 +1322,36 @@ class FieldsAndAttachmentsTest(unittest.TestCase):
                 self.assertTrue(all(not entry.attachments for entry in entries))
                 if failure:
                     self.assertIn("BW_SESSION", warning)
+                    self.assertIn(
+                        "item 'second': CalledProcessError (exit status 1)", warning
+                    )
+
+    def test_attachment_lookup_exception_reports_safe_diagnostics(self):
+        errors = (
+            (FileNotFoundError("sensitive path"), "FileNotFoundError"),
+            (
+                subprocess.CalledProcessError(
+                    7, ["bw", "secret"], stderr="sensitive output"
+                ),
+                "CalledProcessError (exit status 7)",
+            ),
+            (
+                json.JSONDecodeError("invalid", "sensitive document", 0),
+                "JSONDecodeError (line 1, column 1)",
+            ),
+        )
+        for error, expected in errors:
+            with (
+                self.subTest(error=type(error).__name__),
+                patch("bitwarden_to_keepass.convert.subprocess.run", side_effect=error),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                result = convert.BitWarden(None, "password").attachment_filenames(
+                    "item-id"
+                )
+                self.assertIsNone(result)
+                self.assertIn(f"item 'item-id': {expected}", stderr.getvalue())
+                self.assertNotIn("sensitive", stderr.getvalue())
 
     def test_unresolved_suffixed_directory_cannot_share_a_resolved_item(self):
         self.vault["items"] = [
@@ -1467,6 +1528,7 @@ class LiveAttachmentExportTest(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, "")
         if command[1] == "export":
             self.assertEqual(command[2:4], ["--format", "zip"])
+            self.assertNotIn("--raw", command)
             self.zip_path = command[command.index("--output") + 1]
             zip_item = dict(self.items[0], name="exported name")
             with zipfile.ZipFile(self.zip_path, "w") as archive:

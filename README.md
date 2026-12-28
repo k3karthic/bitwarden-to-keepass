@@ -19,10 +19,10 @@ this metadata for authentication, including nonzero signature counters. Passkey
 warnings identify the entry, passkey position, and relying party when available.
 
 Bitwarden password history is imported into KeePass entry history. Historical
-snapshots use the current entry's other fields; the original last-used date and
-any additional history metadata are stored in a protected custom property.
-Records that cannot be imported are retained in a protected custom property and
-produce a warning.
+snapshots use the current entry's other fields and the last-used date at
+whole-second precision; additional history metadata is not retained. Records
+that cannot be imported are retained in a protected custom property and produce
+a warning.
 
 Item creation and revision dates are mapped to KeePass creation and modification
 times. Their original values are preserved in the protected
