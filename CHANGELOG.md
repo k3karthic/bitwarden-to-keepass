@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ignore organization and collection associations, password revision dates, and reprompt settings.
 - Suppress warnings for item IDs, favorite flags, and HTTP authentication settings.
 - Warn when KeePassXC cannot use nonzero passkey counters; accept numeric and string zero without warning.
+- Identify affected entries and passkeys in incomplete-passkey and counter warnings.
 
 ### Fixed
 - Preserve attachments, entry history, historical attachments, and timestamps when applying a KeePass patch.

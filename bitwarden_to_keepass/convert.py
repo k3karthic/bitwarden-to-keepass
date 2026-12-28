@@ -670,13 +670,30 @@ class KeePassConvert:
                     otp_value = f"otpauth://totp/{title}:{username}?secret={totp}"
 
             passkeys = self.__get_passkeys(item)
-            if any(
-                passkey.get("counter") not in (None, "", 0, "0") for passkey in passkeys
-            ):
-                warnings.add(
-                    "Nonzero passkey counters are stored as metadata, "
-                    "but KeePassXC does not use them."
+            for passkey_index, passkey in enumerate(passkeys, start=1):
+                identifier = (
+                    f"Passkey {passkey_index} in entry {title!r} "
+                    f"(item {item_index + 1}"
                 )
+                rp_id = passkey.get("rpId")
+                if isinstance(rp_id, str) and rp_id:
+                    identifier += f", rpId {rp_id!r}"
+                identifier += ")"
+                if passkey.get("counter") not in (None, "", 0, "0"):
+                    warnings.add(
+                        f"{identifier}: nonzero counter is stored as metadata, "
+                        "but KeePassXC does not use it."
+                    )
+                missing = [
+                    key
+                    for key in ("keyValue", "credentialId", "rpId")
+                    if not passkey.get(key)
+                ]
+                if missing and any(has_json_value(value) for value in passkey.values()):
+                    warnings.add(
+                        f"{identifier}: incomplete passkey (missing: "
+                        f"{', '.join(missing)}); data was stored as metadata."
+                    )
             entry = self.__add_entry(
                 dest_group,
                 title,
@@ -911,20 +928,21 @@ def parse_input_json(filename):
     return vault
 
 
+def has_json_value(value):
+    return value is not None and (
+        not isinstance(value, (str, list, dict)) or bool(value)
+    )
+
+
 def unread_json_keys(vault):
     """Find non-empty JSON values which are not consumed by the converter."""
     paths = set()
-
-    def has_value(value):
-        return value is not None and (
-            not isinstance(value, (str, list, dict)) or bool(value)
-        )
 
     def check(obj, allowed, path):
         if not isinstance(obj, dict):
             return
         for key in obj.keys() - allowed:
-            if has_value(obj[key]):
+            if has_json_value(obj[key]):
                 paths.add(f"{path}.{key}")
 
     check(vault, {"encrypted", "folders", "items"}, "$")
@@ -964,7 +982,7 @@ def unread_json_keys(vault):
         )
         for field in item.get("fields") or []:
             check(field, {"name", "type", "value", "linkedId"}, "$.items[].fields[]")
-            if has_value(field.get("linkedId")) and field.get("type") != 3:
+            if has_json_value(field.get("linkedId")) and field.get("type") != 3:
                 paths.add("$.items[].fields[].linkedId")
         if item.get("type") == 1:
             login = item.get("login") or {}
@@ -983,11 +1001,6 @@ def unread_json_keys(vault):
             )
             for uri in login.get("uris") or []:
                 check(uri, {"uri"}, "$.items[].login.uris[]")
-            for passkey in login.get("fido2Credentials") or []:
-                if any(has_value(value) for value in passkey.values()) and not all(
-                    passkey.get(key) for key in ("keyValue", "credentialId", "rpId")
-                ):
-                    paths.add("$.items[].login.fido2Credentials[] (incomplete)")
         if item.get("type") == 5:
             check(
                 item.get("sshKey"),

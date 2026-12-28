@@ -15,7 +15,8 @@ the original value when it is not null.
 
 Additional passkey fields are preserved as protected custom properties prefixed
 with `BITWARDEN_PASSKEY_`; their values are JSON-encoded. KeePassXC does not use
-this metadata for authentication, including nonzero signature counters.
+this metadata for authentication, including nonzero signature counters. Passkey
+warnings identify the entry, passkey position, and relying party when available.
 
 Bitwarden password history is imported into KeePass entry history. Historical
 snapshots use the current entry's other fields; the original last-used date and

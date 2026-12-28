@@ -504,7 +504,10 @@ class PasskeyMetadataTest(unittest.TestCase):
             [base | metadata, base | second_metadata]
         )
         self.assertEqual(status, 2)
-        self.assertIn("Nonzero passkey counters", warnings)
+        self.assertIn(
+            "Passkey 1 in entry 'example' (item 1, rpId 'example.com')", warnings
+        )
+        self.assertIn("nonzero counter is stored as metadata", warnings)
         self.assertNotIn("Debug:", warnings)
         self.assertNotIn("$.items[].login.fido2Credentials[]", warnings)
         for title, expected in (
@@ -528,7 +531,10 @@ class PasskeyMetadataTest(unittest.TestCase):
         passkey = {"rpId": "example.com", "userName": "name", "counter": 0}
         status, warnings = self.convert_passkeys([passkey])
         self.assertEqual(status, 2)
-        self.assertIn("fido2Credentials[] (incomplete)", warnings)
+        self.assertIn(
+            "Passkey 1 in entry 'example' (item 1, rpId 'example.com')", warnings
+        )
+        self.assertIn("incomplete passkey (missing: keyValue, credentialId)", warnings)
         entry = self.entry("example")
         for key, original in passkey.items():
             property_name = "BITWARDEN_PASSKEY_" + key
@@ -551,12 +557,42 @@ class PasskeyMetadataTest(unittest.TestCase):
                 )
                 self.assertEqual(status, 0)
                 self.assertNotIn("Unread JSON keys", warnings)
-                self.assertNotIn("Nonzero passkey counters", warnings)
+                self.assertNotIn("nonzero counter", warnings)
                 value = self.entry("example").get_custom_property(
                     "BITWARDEN_PASSKEY_counter"
                 )
                 assert value is not None
                 self.assertEqual(json.loads(value), counter)
+
+    def test_warnings_identify_each_affected_passkey(self):
+        complete = {
+            "credentialId": "a3e15f8b-27c1-42ae-90cf-a615ad87854f",
+            "keyValue": "a2V5",
+            "rpId": "example.com",
+            "counter": 0,
+        }
+        status, warnings = self.convert_passkeys(
+            [
+                complete,
+                complete | {"rpId": "second.example", "counter": 5},
+                {"rpId": "third.example", "counter": 2},
+            ]
+        )
+        self.assertEqual(status, 2)
+        self.assertNotIn("Passkey 1 in entry", warnings)
+        self.assertIn(
+            "Passkey 2 in entry 'example' (item 1, rpId 'second.example'): "
+            "nonzero counter",
+            warnings,
+        )
+        self.assertIn(
+            "Passkey 3 in entry 'example' (item 1, rpId 'third.example'): "
+            "nonzero counter",
+            warnings,
+        )
+        self.assertIn("incomplete passkey (missing: keyValue, credentialId)", warnings)
+        self.assertNotIn("a2V5", warnings)
+        self.assertNotIn(complete["credentialId"], warnings)
 
 
 class PasswordHistoryTest(unittest.TestCase):
