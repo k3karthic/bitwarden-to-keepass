@@ -9,7 +9,9 @@ Bitwarden JSON or ZIP export).
 
 Folder structure is imported as well as all four [Bitwarden item types][4].
 Custom fields are imported as KeePass custom properties, with hidden fields
-protected. Linked fields are stored as data rather than live links.
+protected. Linked fields are stored as data rather than live links: the JSON
+includes the original linked ID, a target name for username or password, and
+the original value when it is not null.
 
 ### Drawbacks
 

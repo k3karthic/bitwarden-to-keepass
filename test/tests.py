@@ -862,8 +862,32 @@ class FieldsAndAttachmentsTest(unittest.TestCase):
         value = entry.get_custom_property("linked")
         self.assertIsNotNone(value)
         assert value is not None
-        self.assertEqual(json.loads(value)["linkedId"], 100)
+        self.assertEqual(json.loads(value), {"linkedId": 100, "target": "username"})
         self.assertTrue(entry.is_custom_property_protected("linked"))
+
+    def test_linked_fields_preserve_non_null_values_and_unknown_ids(self):
+        self.vault["items"][0]["fields"] = [
+            {"name": "password link", "type": 3, "linkedId": 101, "value": None},
+            {"name": "unknown link", "type": 3, "linkedId": 999, "value": ""},
+            {"name": "username link", "type": 3, "linkedId": 100, "value": "original"},
+        ]
+        status, warning = self.run_convert(self.write_json())
+        self.assertEqual(status, 2)
+        self.assertIn("not live links", warning)
+        entry = self.entry()
+        for name, expected in (
+            ("password link", {"linkedId": 101, "target": "password"}),
+            ("unknown link", {"linkedId": 999, "value": ""}),
+            (
+                "username link",
+                {"linkedId": 100, "target": "username", "value": "original"},
+            ),
+        ):
+            with self.subTest(name=name):
+                value = entry.get_custom_property(name)
+                assert value is not None
+                self.assertEqual(json.loads(value), expected)
+                self.assertTrue(entry.is_custom_property_protected(name))
 
     def test_patch_preserves_attachments(self):
         patch_path = os.path.join(self.temp.name, "patch.kdbx")

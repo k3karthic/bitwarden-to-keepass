@@ -559,10 +559,15 @@ class KeePassConvert:
                     suffix += 1
                 value = field.get("value")
                 if field_type == 3:
-                    value = json.dumps(
-                        {"linkedId": field.get("linkedId"), "value": value},
-                        ensure_ascii=False,
-                    )
+                    linked_id = field.get("linkedId")
+                    link_data = {"linkedId": linked_id}
+                    if linked_id == 100:
+                        link_data["target"] = "username"
+                    elif linked_id == 101:
+                        link_data["target"] = "password"
+                    if value is not None:
+                        link_data["value"] = value
+                    value = json.dumps(link_data, ensure_ascii=False)
                     warnings.add(
                         "Linked custom fields were stored as data, not live links."
                     )
