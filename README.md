@@ -13,6 +13,21 @@ protected. Linked fields are stored as data rather than live links: the JSON
 includes the original linked ID, a target name for username or password, and
 the original value when it is not null.
 
+Additional passkey fields are preserved as protected custom properties prefixed
+with `BITWARDEN_PASSKEY_`; their values are JSON-encoded. KeePassXC does not use
+this metadata for authentication, including nonzero signature counters.
+
+Bitwarden password history is imported into KeePass entry history. Historical
+snapshots use the current entry's other fields; the original last-used date and
+any additional history metadata are stored in a protected custom property.
+Records that cannot be imported are retained in a protected custom property and
+produce a warning.
+
+Item creation and revision dates are mapped to KeePass creation and modification
+times. Their original values are preserved in the protected
+`BITWARDEN_ITEM_TIMESTAMPS` property, including fractional seconds. Invalid
+timestamps are retained there and produce a warning.
+
 ### Drawbacks
 
 BitWarden supports many URLs for an entry while [PyKeePass][5] only supports a
@@ -20,6 +35,13 @@ single URL. The script only copies the first URL into the KeePass database. The
 rest are copied into the `notes` field. likewise, for any bitwarden `card` or
 `identity` type entries, the fields (with labels) will be imported into the
 `notes` field.
+
+Bitwarden shared-vault collections are distinct from personal folders; their
+membership and sharing permissions are not recreated as KeePass groups.
+Collection membership and organization associations are discarded without a
+warning, as are password revision dates and Bitwarden reprompt settings.
+Item IDs, favorite flags, and HTTP authentication settings are not retained;
+item IDs may still be used to match attachments during import.
 
 Pykeepass [requires entries to have a unique title and username combination][6].
 The script adds a suffix to the title (e.g, `name (1)`, `name (2)`) in case of a
@@ -100,23 +122,31 @@ OR (if not installed as tool but run from the bitwarden_to_keepass directory)
 * `-r --replace` don't ask before replacing output file if it exists (defaults to `False`)
 * `-j --json` export vault as an unencrypted JSON
 * `-s --sync` sync bitwarden vault before starting the export
-* `--include-attachments` import attachments from a ZIP export (opt-in; attachments can be up to 500 MB each)
+* `--include-attachments` import attachments from a ZIP export or the live vault (opt-in; attachments can be up to 500 MB each)
 
 Attachments are matched to items by their names in the ZIP export. When names
 are ambiguous, the script queries `bw get item` by item ID and compares the
 live attachment filenames. This requires an installed Bitwarden CLI and a
-valid `BW_SESSION`; it does not unlock or log in automatically. The live vault
-must still match the export. Attachments that cannot be matched uniquely are
-not imported. JSON exports and remote vault access do not provide attachment
-contents.
+valid `BW_SESSION` for local ZIP inputs; it does not unlock or log in
+automatically in that case. The live vault must still match the export.
+Attachments that cannot be matched uniquely are not imported.
+When the input includes attachment metadata, it is retained as a protected,
+JSON-encoded `BITWARDEN_ATTACHMENTS_METADATA` custom property. Some ZIP exports
+contain no attachment metadata, only filenames and contents.
+
+For a live vault, `--include-attachments` runs `bw export --format zip` and
+temporarily stores the unencrypted export in a private temporary directory,
+which is removed after import. ZIP exports may omit shared vault attachments;
+the script warns if live attachment metadata does not match the ZIP.
 
 Without `--include-attachments`, the script warns that attachments are omitted,
-but this warning alone does not affect the exit status. The flag requires a ZIP
-input, not a JSON file or JSON on stdin.
+but this warning alone does not affect the exit status. If an input file is
+provided, the flag requires ZIP rather than JSON or JSON on stdin.
 
 The database is saved even if other data is not imported. In that case the
 script prints warnings to standard error and exits with status 2. Unread JSON
-keys are reported by path, without their values.
+keys with non-empty values are reported by path, without their values. Null,
+empty strings, arrays, and objects are ignored; `false` and `0` are reported.
 
 You need to provide your password only once at the start. The password for the
 Keepass database will be the same as your Bitwarden password, if not overridden with `KP_PASSWORD`.

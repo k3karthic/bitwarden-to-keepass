@@ -9,13 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Import Bitwarden custom fields.
 - Import attachments from unencrypted ZIP exports with `--include-attachments`.
 - Use the Bitwarden CLI to help disambiguate attachment owners when necessary.
+- Import password history into KeePass history and preserve unimportable records.
+- Map item creation and revision dates to KeePass timestamps, retaining their original values.
+- Import live vault attachments with `--include-attachments` and preserve available attachment metadata.
+- Preserve additional passkey metadata in protected custom properties.
 
 ### Changed
 - Warn and exit with status 2 when input data cannot be imported, including unread JSON keys.
 - Warn without changing the exit status when attachments are not requested.
+- Ignore empty unread JSON values and standard CLI object markers.
+- Ignore organization and collection associations, password revision dates, and reprompt settings.
+- Suppress warnings for item IDs, favorite flags, and HTTP authentication settings.
+- Warn when KeePassXC cannot use nonzero passkey counters; accept numeric and string zero without warning.
 
 ### Fixed
-- Preserve attachments when applying a KeePass patch.
+- Preserve attachments, entry history, historical attachments, and timestamps when applying a KeePass patch.
 
 ## [1.1.1] - 2026-12-26
 ### Added
