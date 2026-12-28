@@ -9,11 +9,17 @@
 
 import json
 import os
+import io
+import subprocess
+import sys
 import tempfile
 import unittest
+import zipfile
+from typing import cast
 from unittest.mock import patch
 
 import pykeepass
+from pykeepass.entry import Entry
 
 from bitwarden_to_keepass import convert
 
@@ -557,6 +563,357 @@ class TestSSHKeyConversion(unittest.TestCase):
         self.assertEqual(title, "test_ssh_empty - SSH Key")
         self.assertEqual(password, "")
         self.assertEqual(notes, "Some notes.")
+
+
+class FieldsAndAttachmentsTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.output = os.path.join(self.temp.name, "output.kdbx")
+        self.vault = {
+            "encrypted": False,
+            "folders": [],
+            "items": [
+                {
+                    "name": "example",
+                    "type": 1,
+                    "login": {"username": "user", "password": "password"},
+                    "fields": [
+                        {"name": "text", "type": 0, "value": "hello"},
+                        {"name": "secret", "type": 1, "value": "hidden"},
+                        {"name": "enabled", "type": 2, "value": True},
+                        {"name": "text", "type": 0, "value": "duplicate"},
+                        {"name": "Password", "type": 0, "value": "custom"},
+                    ],
+                }
+            ],
+        }
+
+    def write_json(self):
+        path = os.path.join(self.temp.name, "input.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(self.vault, handle)
+        return path
+
+    def write_zip(self, files=None):
+        path = os.path.join(self.temp.name, "input.zip")
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("data.json", json.dumps(self.vault))
+            for name, data in (files or {}).items():
+                archive.writestr(name, data)
+        return path
+
+    def run_convert(self, path, include=False, session=None):
+        env = {"BITWARDEN_PASS": __MASTER_PASS__}
+        if session is not None:
+            env["BW_SESSION"] = session
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            status = convert.convert(
+                {
+                    "sync": False,
+                    "input": path,
+                    "output": self.output,
+                    "json": "",
+                    "include_attachments": include,
+                }
+            )
+        return status, stderr.getvalue()
+
+    def entry(self) -> Entry:
+        return cast(
+            Entry,
+            pykeepass.PyKeePass(self.output, password=__MASTER_PASS__).find_entries(
+                title="example", first=True
+            ),
+        )
+
+    def test_custom_fields_json_and_zip(self):
+        for path in (self.write_json(), self.write_zip()):
+            with self.subTest(path=path):
+                status, warning = self.run_convert(path)
+                self.assertEqual(status, 0, warning)
+                entry = self.entry()
+                self.assertEqual(entry.get_custom_property("text"), "hello")
+                self.assertEqual(entry.get_custom_property("secret"), "hidden")
+                self.assertTrue(entry.is_custom_property_protected("secret"))
+                self.assertEqual(entry.get_custom_property("enabled"), "true")
+                self.assertEqual(entry.get_custom_property("text (1)"), "duplicate")
+                self.assertEqual(entry.get_custom_property("Password (1)"), "custom")
+                self.assertEqual(entry.password, "password")
+
+    def test_attachment_opt_in(self):
+        path = self.write_zip({"attachments/example/test.bin": b"attachment data"})
+        status, warning = self.run_convert(path)
+        self.assertEqual(status, 0)
+        self.assertIn("--include-attachments", warning)
+        self.assertEqual(self.entry().attachments, [])
+
+        status, warning = self.run_convert(path, include=True)
+        self.assertEqual(status, 0, warning)
+        self.assertNotIn("attachments are not included", warning)
+        attachment = self.entry().attachments[0]
+        self.assertEqual(attachment.filename, "test.bin")
+        self.assertEqual(attachment.data, b"attachment data")
+
+    def test_attachment_omission_notice_does_not_hide_unread_keys(self):
+        self.vault["items"][0]["unexpected"] = "value"
+        path = self.write_zip({"attachments/example/test.bin": b"attachment data"})
+        status, warning = self.run_convert(path)
+        self.assertEqual(status, 2)
+        self.assertIn("--include-attachments", warning)
+        self.assertIn("$.items[].unexpected", warning)
+
+    def test_cli_attachment_omission_exits_successfully(self):
+        path = self.write_zip({"attachments/example/test.bin": b"attachment data"})
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "bitwarden_to_keepass.convert",
+                "-i",
+                path,
+                "-o",
+                self.output,
+            ],
+            env={"BITWARDEN_PASS": __MASTER_PASS__},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("--include-attachments", result.stderr)
+        self.assertEqual(self.entry().attachments, [])
+
+    def test_include_attachments_rejects_json_before_creating_output(self):
+        path = self.write_json()
+        for input_path in (path, "-"):
+            with self.subTest(input_path=input_path):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "bitwarden_to_keepass.convert",
+                        "-i",
+                        input_path,
+                        "-o",
+                        self.output,
+                        "--include-attachments",
+                    ],
+                    env={},
+                    input=json.dumps(self.vault),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("requires a ZIP input file", result.stderr)
+                self.assertFalse(os.path.exists(self.output))
+
+    def test_ambiguous_and_unmatched_attachments(self):
+        self.vault["items"].append(dict(self.vault["items"][0]))
+        path = self.write_zip(
+            {
+                "attachments/example/a": b"one",
+                "attachments/unknown/b": b"two",
+            }
+        )
+        status, warning = self.run_convert(path, include=True)
+        self.assertEqual(status, 2)
+        self.assertIn("could not be matched uniquely", warning)
+        self.assertEqual(self.entry().attachments, [])
+
+    def test_disambiguate_suffixed_directories_with_item_ids(self):
+        self.vault["items"] = [
+            {
+                "name": "example",
+                "id": item_id,
+                "type": 1,
+                "login": {"username": item_id, "password": "password"},
+            }
+            for item_id in ("first", "second", "third")
+        ]
+        path = self.write_zip(
+            {
+                "attachments/example/a": b"one",
+                "attachments/example_1/a": b"one",
+                "attachments/example_1/b": b"two",
+            }
+        )
+        live_files = {"first": ["a"], "second": ["a", "b"], "third": []}
+
+        def bw_get(command, **kwargs):
+            self.assertEqual(kwargs["env"]["BW_SESSION"], "session")
+            item_id = command[3]
+            self.assertEqual(command[:3], ["bw", "get", "item"])
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                json.dumps(
+                    {
+                        "id": item_id,
+                        "attachments": [
+                            {"fileName": name} for name in live_files[item_id]
+                        ],
+                    }
+                ),
+            )
+
+        with patch(
+            "bitwarden_to_keepass.convert.subprocess.run", side_effect=bw_get
+        ) as bw:
+            status, warning = self.run_convert(path, include=True, session="session")
+        self.assertEqual(status, 2)  # Item IDs are also reported as unread JSON keys.
+        self.assertNotIn("could not be matched", warning)
+        self.assertEqual(bw.call_count, 3)
+        database = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+        for username, expected in live_files.items():
+            entry = cast(Entry, database.find_entries(username=username, first=True))
+            self.assertCountEqual([a.filename for a in entry.attachments], expected)
+            for attachment in entry.attachments:
+                self.assertEqual(
+                    attachment.data, b"one" if attachment.filename == "a" else b"two"
+                )
+
+    def test_cli_is_not_called_when_attachments_not_requested_or_unambiguous(self):
+        self.vault["items"].append(dict(self.vault["items"][0]))
+        ambiguous_path = self.write_zip({"attachments/example/a": b"one"})
+        with patch("bitwarden_to_keepass.convert.subprocess.run") as bw:
+            self.run_convert(ambiguous_path)
+            bw.assert_not_called()
+        self.vault["items"].pop()
+        unambiguous_path = self.write_zip({"attachments/example/a": b"one"})
+        with patch("bitwarden_to_keepass.convert.subprocess.run") as bw:
+            self.run_convert(unambiguous_path, include=True)
+            bw.assert_not_called()
+
+    def test_cli_failure_or_duplicate_metadata_cannot_assign_attachments(self):
+        self.vault["items"] = [
+            {
+                "name": "example",
+                "id": item_id,
+                "type": 1,
+                "login": {"username": item_id},
+            }
+            for item_id in ("first", "second")
+        ]
+        path = self.write_zip({"attachments/example/a": b"one"})
+        for failure in (False, True):
+
+            def bw_get(command, **kwargs):
+                item_id = command[3]
+                if failure and item_id == "second":
+                    raise subprocess.CalledProcessError(1, command)
+                return subprocess.CompletedProcess(
+                    command,
+                    0,
+                    json.dumps({"id": item_id, "attachments": [{"fileName": "a"}]}),
+                )
+
+            with (
+                self.subTest(failure=failure),
+                patch(
+                    "bitwarden_to_keepass.convert.subprocess.run", side_effect=bw_get
+                ),
+            ):
+                status, warning = self.run_convert(path, include=True)
+                self.assertEqual(status, 2)
+                self.assertIn("could not be matched uniquely", warning)
+                database = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+                entries = database.entries
+                assert entries is not None
+                self.assertTrue(all(not entry.attachments for entry in entries))
+                if failure:
+                    self.assertIn("BW_SESSION", warning)
+
+    def test_unresolved_suffixed_directory_cannot_share_a_resolved_item(self):
+        self.vault["items"] = [
+            {"name": name, "id": name, "type": 1, "login": {"username": name}}
+            for name in ("example", "example_1")
+        ]
+        path = self.write_zip(
+            {"attachments/example/a": b"one", "attachments/example_1/b": b"two"}
+        )
+        with patch(
+            "bitwarden_to_keepass.convert.subprocess.run",
+            side_effect=FileNotFoundError,
+        ):
+            status, warning = self.run_convert(path, include=True)
+        self.assertEqual(status, 2)
+        self.assertIn("could not be matched uniquely", warning)
+        database = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+        entries = database.entries
+        assert entries is not None
+        self.assertTrue(all(not entry.attachments for entry in entries))
+
+    def test_unread_nested_keys_and_linked_field_warn(self):
+        self.vault["items"][0]["login"]["newFeature"] = {"private": "do not print"}
+        self.vault["items"][0]["fields"].append(
+            {"name": "linked", "type": 3, "linkedId": 100, "value": None}
+        )
+        status, warning = self.run_convert(self.write_json())
+        self.assertEqual(status, 2)
+        self.assertIn("$.items[].login.newFeature", warning)
+        self.assertNotIn("do not print", warning)
+        self.assertIn("not live links", warning)
+        entry = self.entry()
+        value = entry.get_custom_property("linked")
+        self.assertIsNotNone(value)
+        assert value is not None
+        self.assertEqual(json.loads(value)["linkedId"], 100)
+        self.assertTrue(entry.is_custom_property_protected("linked"))
+
+    def test_patch_preserves_attachments(self):
+        patch_path = os.path.join(self.temp.name, "patch.kdbx")
+        patch_db = pykeepass.create_database(patch_path, password=__MASTER_PASS__)
+        entry = patch_db.add_entry(patch_db.root_group, "patch", "", "")
+        binary_id = patch_db.add_binary(b"patch data")
+        entry.add_attachment(binary_id, "patch.bin")
+        patch_db.save()
+
+        with patch.dict(
+            os.environ,
+            {"BITWARDEN_PASS": __MASTER_PASS__, "PATCH_PASS": __MASTER_PASS__},
+            clear=True,
+        ):
+            status = convert.convert(
+                {
+                    "sync": False,
+                    "input": self.write_json(),
+                    "output": self.output,
+                    "json": "",
+                    "patch": patch_path,
+                }
+            )
+        self.assertEqual(status, 0)
+        database = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+        patched = cast(Entry, database.find_entries(title="patch", first=True))
+        self.assertEqual(patched.attachments[0].filename, "patch.bin")
+        self.assertEqual(patched.attachments[0].data, b"patch data")
+
+    def test_cli_exit_status_and_saved_output(self):
+        self.vault["items"][0]["unexpected"] = "value"
+        path = self.write_json()
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "bitwarden_to_keepass.convert",
+                "-i",
+                path,
+                "-o",
+                self.output,
+            ],
+            env={"BITWARDEN_PASS": __MASTER_PASS__},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("$.items[].unexpected", result.stderr)
+        self.assertEqual(self.entry().username, "user")
 
 
 class PatchTest(unittest.TestCase):

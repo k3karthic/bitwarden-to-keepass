@@ -15,9 +15,11 @@ import os
 import subprocess
 import sys
 import uuid
+import zipfile
 from collections import Counter
 
 import pykeepass
+from pykeepass.entry import reserved_keys
 
 ##
 # Classes
@@ -180,6 +182,38 @@ class BitWarden:
             print(f"Failed to parse items from Bitwarden: {e}", file=sys.stderr)
             print(f"Received: {run_out.stdout}", file=sys.stderr)
             sys.exit(-1)
+
+    def attachment_filenames(self, item_id):
+        """Read attachment names for one exact item using an existing CLI session."""
+        try:
+            result = subprocess.run(
+                ["bw", "get", "item", item_id, "--raw", "--nointeraction"],
+                capture_output=True,
+                check=True,
+                text=True,
+                env=self.env,
+                stdin=subprocess.DEVNULL,
+            )
+            item = json.loads(result.stdout)
+            if not isinstance(item, dict) or item.get("id") != item_id:
+                return None
+            if "attachments" not in item:
+                return None
+            attachments = item["attachments"]
+            if attachments is None:
+                return Counter()
+            if not isinstance(attachments, list):
+                return None
+            names = []
+            for attachment in attachments:
+                if not isinstance(attachment, dict) or not isinstance(
+                    attachment.get("fileName"), str
+                ):
+                    return None
+                names.append(attachment["fileName"])
+            return Counter(names)
+        except (FileNotFoundError, subprocess.CalledProcessError, json.JSONDecodeError):
+            return None
 
     def export_json(self, output):
         """Export JSON vault"""
@@ -462,15 +496,17 @@ class KeePassConvert:
 
         self.groups = groups_dict
 
-    def items_to_entries(self, items_list):
+    def items_to_entries(self, items_list, attachments=None, warnings=None):
         """Convert BitWarden item to KeePass entry"""
 
         if self.groups is None:
             raise Exception("Run folders_to_groups before running items_to_entries")
 
+        attachments = attachments or {}
+        warnings = warnings if warnings is not None else set()
         seen_entries = Counter({})
 
-        for item in items_list:
+        for item_index, item in enumerate(items_list):
             group_id = "root"
             dest_group = self.kp_db.root_group
             if (
@@ -502,7 +538,7 @@ class KeePassConvert:
                     otp_value = f"otpauth://totp/{title}:{username}?secret={totp}"
 
             passkeys = self.__get_passkeys(item)
-            self.__add_entry(
+            entry = self.__add_entry(
                 dest_group,
                 title,
                 username,
@@ -512,6 +548,38 @@ class KeePassConvert:
                 otp_value,
                 passkeys[0] if passkeys else None,
             )
+
+            for field in item.get("fields") or []:
+                field_type = field.get("type", 0)
+                name = field.get("name") or "Unnamed field"
+                base_name = name
+                suffix = 1
+                while name in reserved_keys or name in entry.custom_properties:
+                    name = f"{base_name} ({suffix})"
+                    suffix += 1
+                value = field.get("value")
+                if field_type == 3:
+                    value = json.dumps(
+                        {"linkedId": field.get("linkedId"), "value": value},
+                        ensure_ascii=False,
+                    )
+                    warnings.add(
+                        "Linked custom fields were stored as data, not live links."
+                    )
+                elif field_type not in (0, 1, 2):
+                    warnings.add("Unknown custom field types may not be preserved.")
+                if value is None:
+                    value = ""
+                elif not isinstance(value, str):
+                    value = (
+                        str(value).lower() if isinstance(value, bool) else str(value)
+                    )
+                entry.set_custom_property(name, value, protect=field_type not in (0, 2))
+
+            for archive_path, info, filename in attachments.get(item_index, []):
+                with zipfile.ZipFile(archive_path) as archive:
+                    binary_id = self.kp_db.add_binary(archive.read(info))
+                entry.add_attachment(binary_id, filename)
 
             for passkey in passkeys[1:]:
                 seen_entries[seen_key] += 1
@@ -586,6 +654,9 @@ class KeePassConvert:
                     prop_value,
                     protect=entry.is_custom_property_protected(prop_key),
                 )
+            for attachment in entry.attachments:
+                binary_id = self.kp_db.add_binary(attachment.data)
+                added_entry.add_attachment(binary_id, attachment.filename)
 
             print(f"  ADD: [{patch_group_name}] {entry.title} / {entry.username}")
             existing.add(key)
@@ -624,6 +695,13 @@ def parse_input_json(filename):
 
     if filename == "-":
         input_str = sys.stdin.read()
+    elif zipfile.is_zipfile(os.path.expanduser(filename)):
+        with zipfile.ZipFile(os.path.expanduser(filename)) as archive:
+            try:
+                input_str = archive.read("data.json").decode("utf-8-sig")
+            except KeyError:
+                print("ZIP export does not contain data.json.", file=sys.stderr)
+                sys.exit(1)
     else:
         with open(os.path.expanduser(filename), "r", encoding="utf-8") as fname:
             input_str = fname.read()
@@ -634,10 +712,150 @@ def parse_input_json(filename):
             print("Unsupported: exported json file is encrypted")
             sys.exit(-1)
     except json.decoder.JSONDecodeError as err:
-        print(err)
-        sys.exit(-1)
+        print(f"Failed to parse input JSON: {err}", file=sys.stderr)
+        sys.exit(1)
 
     return vault
+
+
+def unread_json_keys(vault):
+    """Find JSON paths which are not consumed by the converter."""
+    paths = set()
+
+    def check(obj, allowed, path):
+        if not isinstance(obj, dict):
+            return
+        for key in obj.keys() - allowed:
+            paths.add(f"{path}.{key}")
+
+    check(vault, {"encrypted", "folders", "items"}, "$")
+    for folder in vault.get("folders") or []:
+        check(folder, {"id", "name"}, "$.folders[]")
+    for item in vault.get("items") or []:
+        check(
+            item,
+            {"name", "type", "folderId", "notes", "fields"}
+            | {1: {"login"}, 3: {"card"}, 4: {"identity"}, 5: {"sshKey"}}.get(
+                item.get("type"), set()
+            ),
+            "$.items[]",
+        )
+        for field in item.get("fields") or []:
+            check(field, {"name", "type", "value", "linkedId"}, "$.items[].fields[]")
+            if field.get("linkedId") is not None and field.get("type") != 3:
+                paths.add("$.items[].fields[].linkedId")
+        if item.get("type") == 1:
+            login = item.get("login") or {}
+            check(
+                login,
+                {"uris", "username", "password", "totp", "fido2Credentials"},
+                "$.items[].login",
+            )
+            for uri in login.get("uris") or []:
+                check(uri, {"uri"}, "$.items[].login.uris[]")
+            for passkey in login.get("fido2Credentials") or []:
+                check(
+                    passkey,
+                    {
+                        "keyValue",
+                        "credentialId",
+                        "rpId",
+                        "userName",
+                        "userDisplayName",
+                        "userHandle",
+                    },
+                    "$.items[].login.fido2Credentials[]",
+                )
+                if not all(
+                    passkey.get(key) for key in ("keyValue", "credentialId", "rpId")
+                ):
+                    paths.add("$.items[].login.fido2Credentials[] (incomplete)")
+        if item.get("type") == 5:
+            check(
+                item.get("sshKey"),
+                {"privateKey", "publicKey", "keyFingerprint"},
+                "$.items[].sshKey",
+            )
+    return paths
+
+
+def load_zip_attachments(filename, items, include, warnings, bw_vault):
+    """Match archive attachments by item name without extracting archive paths."""
+    attachments = {}
+    names = {}
+    for index, item in enumerate(items):
+        names.setdefault(item["name"], []).append(index)
+
+    directories = {}
+    with zipfile.ZipFile(os.path.expanduser(filename)) as archive:
+        for info in archive.infolist():
+            if info.is_dir() or info.filename == "data.json":
+                continue
+            if not info.filename.startswith("attachments/"):
+                warnings.add("Unrecognized files in the ZIP export were not imported.")
+                continue
+            if not include:
+                continue
+            relative = info.filename[len("attachments/") :]
+            item_name, separator, attachment_name = relative.rpartition("/")
+            if not separator or not attachment_name:
+                warnings.add(
+                    "Some ZIP attachments could not be matched uniquely to an item."
+                )
+            else:
+                directories.setdefault(item_name, []).append((info, attachment_name))
+
+    candidates = {}
+    for directory in directories:
+        matches = set(names.get(directory, []))
+        base, separator, suffix = directory.rpartition("_")
+        if separator and suffix.isascii() and suffix.isdigit() and int(suffix) > 0:
+            matches.update(names.get(base, []))
+        candidates[directory] = matches
+
+    ambiguous = {
+        index
+        for matches in candidates.values()
+        if len(matches) > 1
+        for index in matches
+    }
+    metadata = {}
+    for index in ambiguous:
+        item_id = items[index].get("id")
+        metadata[index] = (
+            bw_vault.attachment_filenames(item_id)
+            if isinstance(item_id, str) and item_id
+            else None
+        )
+    if any(value is None for value in metadata.values()):
+        warnings.add(
+            "Could not read live Bitwarden attachment metadata; "
+            "check item IDs and the BW_SESSION environment variable."
+        )
+
+    possible = {}
+    for directory, matches in candidates.items():
+        if len(matches) > 1 and all(metadata[index] is not None for index in matches):
+            filenames = Counter(name for _, name in directories[directory])
+            possible[directory] = {
+                index for index in matches if metadata[index] == filenames
+            }
+        else:
+            possible[directory] = matches
+
+    occurrences = Counter(index for matches in possible.values() for index in matches)
+    for directory, files in directories.items():
+        matches = possible[directory]
+        if len(matches) != 1 or occurrences[next(iter(matches))] != 1:
+            warnings.add(
+                "Some ZIP attachments could not be matched uniquely to an item."
+            )
+            continue
+        index = next(iter(matches))
+        attachments[index] = [
+            (os.path.expanduser(filename), info, name) for info, name in files
+        ]
+    return attachments
 
 
 def convert(params):
@@ -645,6 +863,17 @@ def convert(params):
 
     if params.get("input") == "-" and params.get("sync"):
         print("Cannot use --sync with stdin input.", file=sys.stderr)
+        sys.exit(1)
+
+    input_path = params.get("input")
+    if (
+        params.get("include_attachments")
+        and input_path is not None
+        and (
+            input_path == "-" or not zipfile.is_zipfile(os.path.expanduser(input_path))
+        )
+    ):
+        print("--include-attachments requires a ZIP input file.", file=sys.stderr)
         sys.exit(1)
 
     password_from_env = False
@@ -690,7 +919,8 @@ def convert(params):
     print("")
 
     kp_db = KeePassConvert(params["output"], kp_password)
-    bw_vault = BitWarden(parse_input_json(params["input"]) or None, password)
+    vault = parse_input_json(params["input"])
+    bw_vault = BitWarden(vault or None, password)
 
     if params.get("input") is None:
         email = os.environ.get("BW_EMAIL")
@@ -704,10 +934,33 @@ def convert(params):
         bw_vault.sync()
 
     print("Fetching folders...")
-    kp_db.folders_to_groups(bw_vault.fetch_bitwarden_folders())
+    folders = bw_vault.fetch_bitwarden_folders()
+    kp_db.folders_to_groups(folders)
 
     print("Fetching items...")
-    kp_db.items_to_entries(bw_vault.fetch_bitwarden_items())
+    items = bw_vault.fetch_bitwarden_items()
+    warnings = set()
+    unread = unread_json_keys(
+        vault if vault is not None else {"folders": folders, "items": items}
+    )
+    if unread:
+        warnings.add("Unread JSON keys: " + ", ".join(sorted(unread)))
+    attachments = {}
+    if (
+        input_path
+        and input_path != "-"
+        and zipfile.is_zipfile(os.path.expanduser(input_path))
+    ):
+        attachments = load_zip_attachments(
+            input_path,
+            items,
+            params.get("include_attachments", False),
+            warnings,
+            bw_vault,
+        )
+    elif params.get("include_attachments"):
+        warnings.add("Attachments can only be imported from a ZIP export.")
+    kp_db.items_to_entries(items, attachments, warnings)
 
     print("")
 
@@ -736,6 +989,18 @@ def convert(params):
     if len(params["json"]) > 0:
         bw_vault.export_json(params["json"])
 
+    if not params.get("include_attachments"):
+        print(
+            "Warning: attachments are not included; use --include-attachments "
+            "with a ZIP export to import them.",
+            file=sys.stderr,
+        )
+    for warning in sorted(warnings):
+        print(f"Warning: {warning}", file=sys.stderr)
+    if warnings:
+        print("Warning: the KeePass database may have missing data.", file=sys.stderr)
+    return 2 if warnings else 0
+
 
 ##
 # Main
@@ -749,7 +1014,7 @@ def main():
         "-i",
         "--input",
         required=False,
-        help="BitWarden unencrypted JSON file. Use '-' for stdin.",
+        help="BitWarden unencrypted JSON or ZIP export. Use '-' for JSON on stdin.",
     )
 
     parser.add_argument("-o", "--output", required=True, help="Output kdbx file path")
@@ -782,6 +1047,12 @@ def main():
     )
 
     parser.add_argument(
+        "--include-attachments",
+        action="store_true",
+        help="Import attachments from a ZIP export (attachments can be very large)",
+    )
+
+    parser.add_argument(
         "-p",
         "--patch",
         required=False,
@@ -810,7 +1081,7 @@ def main():
         if res not in ["Y", "y"]:
             sys.exit()
 
-    convert(vars(args))
+    sys.exit(convert(vars(args)))
 
 
 if __name__ == "__main__":

@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-28
+### Added
+- Import Bitwarden custom fields.
+- Import attachments from unencrypted ZIP exports with `--include-attachments`.
+- Use the Bitwarden CLI to help disambiguate attachment owners when necessary.
+
+### Changed
+- Warn and exit with status 2 when input data cannot be imported, including unread JSON keys.
+- Warn without changing the exit status when attachments are not requested.
+
+### Fixed
+- Preserve attachments when applying a KeePass patch.
+
 ## [1.1.1] - 2026-12-26
 ### Added
 - Support noninteractive Bitwarden login with `BW_EMAIL` and `BW_PASSWORD`.

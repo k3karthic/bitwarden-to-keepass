@@ -5,9 +5,11 @@ Python script to convert a [BitWarden][1] Vault into a [KeePass][2] Database (kd
 ## Design
 
 The script reads a BitWarden vault (either remote or a local unencrypted
-Bitwarden JSON file).
+Bitwarden JSON or ZIP export).
 
 Folder structure is imported as well as all four [Bitwarden item types][4].
+Custom fields are imported as KeePass custom properties, with hidden fields
+protected. Linked fields are stored as data rather than live links.
 
 ### Drawbacks
 
@@ -91,11 +93,28 @@ OR (if not installed as tool but run from the bitwarden_to_keepass directory)
 
 ### Options
 
-* `-i --input` input filename (unencrypted JSON) (optional)
+* `-i --input` input filename (unencrypted JSON or ZIP; `-` for JSON on stdin) (optional)
 * `-o --output` output kdbx filename
 * `-r --replace` don't ask before replacing output file if it exists (defaults to `False`)
 * `-j --json` export vault as an unencrypted JSON
 * `-s --sync` sync bitwarden vault before starting the export
+* `--include-attachments` import attachments from a ZIP export (opt-in; attachments can be up to 500 MB each)
+
+Attachments are matched to items by their names in the ZIP export. When names
+are ambiguous, the script queries `bw get item` by item ID and compares the
+live attachment filenames. This requires an installed Bitwarden CLI and a
+valid `BW_SESSION`; it does not unlock or log in automatically. The live vault
+must still match the export. Attachments that cannot be matched uniquely are
+not imported. JSON exports and remote vault access do not provide attachment
+contents.
+
+Without `--include-attachments`, the script warns that attachments are omitted,
+but this warning alone does not affect the exit status. The flag requires a ZIP
+input, not a JSON file or JSON on stdin.
+
+The database is saved even if other data is not imported. In that case the
+script prints warnings to standard error and exits with status 2. Unread JSON
+keys are reported by path, without their values.
 
 You need to provide your password only once at the start. The password for the
 Keepass database will be the same as your Bitwarden password, if not overridden with `KP_PASSWORD`.
@@ -128,10 +147,11 @@ omit if you don't want to replace the output file.
 
 ### Local File
 
-You can use a local json export (unencrypted) of the BitWarden vault.
+You can use a local JSON or ZIP export (unencrypted) of the BitWarden vault.
 [Instructions for exporting a vault][7].
 
     $ bw2kp -i <path to vault json> -o <path to output kdbx>
+    $ bw2kp -i <path to vault zip> --include-attachments -o <path to output kdbx>
 
 ## Testing
 
