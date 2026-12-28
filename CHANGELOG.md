@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Import Bitwarden custom fields.
 - Import attachments from unencrypted ZIP exports with `--include-attachments`.
 - Use the Bitwarden CLI to help disambiguate attachment owners when necessary.
-- Import password history into KeePass history and preserve unimportable records.
-- Map item creation and revision dates to KeePass timestamps, retaining their original values.
+- Import password history into the primary KeePass entry and preserve unimportable records.
+- Map item creation and revision dates to KeePass timestamps.
 - Import live vault attachments with `--include-attachments` and preserve available attachment metadata.
 - Preserve additional passkey metadata in protected custom properties.
 
@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Preserve attachments, entry history, historical attachments, and timestamps when applying a KeePass patch.
+- Reject patch and output paths that refer to the same file to prevent overwriting the patch.
 
 ## [1.1.1] - 2026-12-26
 ### Added

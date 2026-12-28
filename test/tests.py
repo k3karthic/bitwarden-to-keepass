@@ -703,7 +703,7 @@ class PasswordHistoryTest(unittest.TestCase):
                 assert value is not None
                 self.assertEqual(json.loads(value), invalid)
 
-    def test_history_is_available_on_each_passkey_entry(self):
+    def test_history_is_only_on_primary_entry_with_multiple_passkeys(self):
         self.item["creationDate"] = "2020-01-01T00:00:00Z"
         self.item["revisionDate"] = "2024-01-01T12:00:00Z"
         self.item["passwordHistory"] = [
@@ -714,15 +714,45 @@ class PasswordHistoryTest(unittest.TestCase):
             "keyValue": "a2V5",
             "rpId": "example.com",
         }
-        self.item["login"]["fido2Credentials"] = [passkey, passkey]
+        self.item["login"]["fido2Credentials"] = [passkey, passkey, passkey]
         status, warning = self.run_convert()
         self.assertEqual(status, 0, warning)
         database = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
-        for title in ("example", "example (1)"):
+        for title in ("example", "example (1)", "example (2)"):
             entry = cast(Entry, database.find_entries(title=title, first=True))
-            self.assertEqual([old.password for old in entry.history], ["old-password"])
+            expected_history = ["old-password"] if title == "example" else []
+            self.assertEqual([old.password for old in entry.history], expected_history)
+            self.assertEqual(entry.password, "current-password")
+            self.assertIn("Passkey", entry.tags)
             self.assertEqual(entry.ctime, datetime(2020, 1, 1, tzinfo=timezone.utc))
             self.assertEqual(entry.mtime, datetime(2024, 1, 1, 12, tzinfo=timezone.utc))
+
+    def test_unimported_history_is_only_preserved_on_primary_entry(self):
+        self.item["passwordHistory"] = [{"password": "no-date"}]
+        passkey = {
+            "credentialId": "a3e15f8b-27c1-42ae-90cf-a615ad87854f",
+            "keyValue": "a2V5",
+            "rpId": "example.com",
+        }
+        self.item["login"]["fido2Credentials"] = [passkey, passkey]
+        status, warning = self.run_convert()
+        self.assertEqual(status, 2)
+        self.assertIn("could not be imported into KeePass history", warning)
+        database = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+        primary = cast(Entry, database.find_entries(title="example", first=True))
+        additional = cast(Entry, database.find_entries(title="example (1)", first=True))
+        value = primary.get_custom_property("BITWARDEN_PASSWORD_HISTORY_UNIMPORTED")
+        assert value is not None
+        self.assertEqual(json.loads(value), self.item["passwordHistory"])
+        self.assertTrue(
+            primary.is_custom_property_protected(
+                "BITWARDEN_PASSWORD_HISTORY_UNIMPORTED"
+            )
+        )
+        self.assertIsNone(
+            additional.get_custom_property("BITWARDEN_PASSWORD_HISTORY_UNIMPORTED")
+        )
+        self.assertEqual(additional.password, "current-password")
 
     def test_item_timestamps_roundtrip_and_ignored_fields(self):
         self.item["creationDate"] = "2020-01-02T03:04:05.123+02:00"
@@ -738,30 +768,16 @@ class PasswordHistoryTest(unittest.TestCase):
         self.assertEqual(
             entry.mtime, datetime(2024, 6, 2, 10, 30, 45, tzinfo=timezone.utc)
         )
-        metadata = entry.get_custom_property("BITWARDEN_ITEM_TIMESTAMPS")
-        assert metadata is not None
-        self.assertEqual(
-            json.loads(metadata),
-            {
-                "creationDate": "2020-01-02T03:04:05.123+02:00",
-                "revisionDate": "2024-06-02T10:30:45.456Z",
-            },
-        )
-        self.assertTrue(entry.is_custom_property_protected("BITWARDEN_ITEM_TIMESTAMPS"))
+        self.assertIsNone(entry.get_custom_property("BITWARDEN_ITEM_TIMESTAMPS"))
 
-    def test_invalid_item_timestamps_are_preserved_and_warned(self):
+    def test_invalid_item_timestamps_are_not_imported_and_warned(self):
         self.item["creationDate"] = "not-a-date"
         self.item["revisionDate"] = False
         status, warning = self.run_convert()
         self.assertEqual(status, 2)
         self.assertIn("could not be imported into KeePass timestamps", warning)
         self.assertNotIn("not-a-date", warning)
-        metadata = self.entry().get_custom_property("BITWARDEN_ITEM_TIMESTAMPS")
-        assert metadata is not None
-        self.assertEqual(
-            json.loads(metadata),
-            {"creationDate": "not-a-date", "revisionDate": False},
-        )
+        self.assertIsNone(self.entry().get_custom_property("BITWARDEN_ITEM_TIMESTAMPS"))
 
     def test_shared_vault_associations_are_ignored(self):
         self.item["organizationId"] = "organization-id"
@@ -1016,11 +1032,11 @@ class FieldsAndAttachmentsTest(unittest.TestCase):
         self.assertEqual(
             entry.get_custom_property("BITWARDEN_ITEM_TIMESTAMPS"), "custom date"
         )
+        self.assertEqual(
+            entry.get_custom_property("BITWARDEN_ITEM_TIMESTAMPS (1)"), "other date"
+        )
+        self.assertIsNone(entry.get_custom_property("BITWARDEN_ITEM_TIMESTAMPS (2)"))
         for name, expected in (
-            (
-                "BITWARDEN_ITEM_TIMESTAMPS (2)",
-                {"creationDate": "2024-01-01T00:00:00Z"},
-            ),
             ("BITWARDEN_PASSWORD_HISTORY_UNIMPORTED (1)", item["passwordHistory"]),
         ):
             value = entry.get_custom_property(name)
@@ -1622,6 +1638,80 @@ class LiveAttachmentExportTest(unittest.TestCase):
         self.assertIn("Failed to export", stderr.getvalue())
         assert self.zip_path is not None
         self.assertFalse(os.path.exists(self.zip_path))
+
+
+class PatchOutputValidationTest(unittest.TestCase):
+    def test_patch_aliases_are_rejected_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            patch_path = os.path.join(directory, "patch.kdbx")
+            with open(patch_path, "wb") as handle:
+                handle.write(b"original patch")
+            symlink = os.path.join(directory, "symlink.kdbx")
+            hardlink = os.path.join(directory, "hardlink.kdbx")
+            os.symlink(patch_path, symlink)
+            os.link(patch_path, hardlink)
+            aliases = (
+                patch_path,
+                os.path.join(directory, ".", "patch.kdbx"),
+                os.path.relpath(patch_path),
+                symlink,
+                hardlink,
+            )
+            for output in aliases:
+                with (
+                    self.subTest(output=output),
+                    patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                    self.assertRaises(SystemExit) as result,
+                ):
+                    convert.convert({"patch": patch_path, "output": output})
+                self.assertEqual(result.exception.code, 1)
+                self.assertIn(
+                    "Patch and output must be different files", stderr.getvalue()
+                )
+                with open(patch_path, "rb") as handle:
+                    self.assertEqual(handle.read(), b"original patch")
+
+    def test_same_missing_patch_and_output_is_not_created(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("sys.stderr", new_callable=io.StringIO),
+        ):
+            path = os.path.join(directory, "missing.kdbx")
+            with self.assertRaises(SystemExit) as result:
+                convert.convert({"patch": path, "output": path})
+            self.assertEqual(result.exception.code, 1)
+            self.assertFalse(os.path.exists(path))
+
+    def test_cli_rejects_same_file_before_prompt_with_or_without_replace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "patch.kdbx")
+            with open(path, "wb") as handle:
+                handle.write(b"original patch")
+            for replace in ([], ["-r", "True"]):
+                with self.subTest(replace=replace):
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "bitwarden_to_keepass.convert",
+                            "-o",
+                            path,
+                            "--patch",
+                            path,
+                            *replace,
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(
+                        "Patch and output must be different files", result.stderr
+                    )
+                    self.assertNotIn("Replace?", result.stdout)
+                    with open(path, "rb") as handle:
+                        self.assertEqual(handle.read(), b"original patch")
 
 
 class PatchTest(unittest.TestCase):

@@ -22,12 +22,12 @@ Bitwarden password history is imported into KeePass entry history. Historical
 snapshots use the current entry's other fields and the last-used date at
 whole-second precision; additional history metadata is not retained. Records
 that cannot be imported are retained in a protected custom property and produce
-a warning.
+a warning. When an item has multiple passkeys, history is stored only on its
+primary entry, not on entries created for additional passkeys.
 
 Item creation and revision dates are mapped to KeePass creation and modification
-times. Their original values are preserved in the protected
-`BITWARDEN_ITEM_TIMESTAMPS` property, including fractional seconds. Invalid
-timestamps are retained there and produce a warning.
+times at whole-second precision, normalized to UTC. Invalid timestamps are not
+retained and produce a warning.
 
 ### Drawbacks
 
@@ -124,6 +124,7 @@ OR (if not installed as tool but run from the bitwarden_to_keepass directory)
 * `-j --json` export vault as an unencrypted JSON
 * `-s --sync` sync bitwarden vault before starting the export
 * `--include-attachments` import attachments from a ZIP export or the live vault (opt-in; attachments can be up to 500 MB each)
+* `-p --patch` merge entries from an existing KeePass database into the converted output; the patch and output must be different files
 
 Attachments are matched to items by their names in the ZIP export. When names
 are ambiguous, the script queries `bw get item` by item ID and compares the

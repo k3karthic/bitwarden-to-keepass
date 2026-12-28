@@ -279,7 +279,6 @@ class KeePassConvert:
     PASSKEY_USERNAME = "KPEX_PASSKEY_USERNAME"
     PASSKEY_USER_HANDLE = "KPEX_PASSKEY_USER_HANDLE"
     PASSKEY_METADATA_PREFIX = "BITWARDEN_PASSKEY_"
-    ITEM_TIMESTAMPS = "BITWARDEN_ITEM_TIMESTAMPS"
     PASSWORD_HISTORY_UNIMPORTED = "BITWARDEN_PASSWORD_HISTORY_UNIMPORTED"
 
     def __init__(self, output, password):
@@ -560,14 +559,12 @@ class KeePassConvert:
             value = json.dumps(value, ensure_ascii=False)
         entry.set_custom_property(name, value, protect=protect)
 
-    @classmethod
-    def __apply_item_timestamps(cls, entry, item, warnings):
-        original_dates = {}
+    @staticmethod
+    def __apply_item_timestamps(entry, item, warnings):
         for key, attribute in (("creationDate", "ctime"), ("revisionDate", "mtime")):
             value = item.get(key)
             if value is None or value == "" or value == [] or value == {}:
                 continue
-            original_dates[key] = value
             try:
                 if not isinstance(value, str):
                     raise ValueError
@@ -577,19 +574,8 @@ class KeePassConvert:
                 setattr(entry, attribute, timestamp.astimezone(timezone.utc))
             except (ValueError, OverflowError):
                 warnings.add(
-                    "Some item timestamps were preserved as data "
-                    "but could not be imported into KeePass timestamps."
+                    "Some item timestamps could not be imported into KeePass timestamps."
                 )
-        if original_dates:
-            # KDBX 4 loses fractional seconds and offsets; retain originals, even if invalid.
-            cls.__set_property(
-                entry,
-                cls.ITEM_TIMESTAMPS,
-                original_dates,
-                collision="suffix",
-                encode_json=True,
-                protect=True,
-            )
 
     @classmethod
     def __apply_password_history(cls, entry, item, warnings):
@@ -817,7 +803,6 @@ class KeePassConvert:
                     passkey,
                 )
                 self.__apply_item_timestamps(passkey_entry, item, warnings)
-                self.__apply_password_history(passkey_entry, item, warnings)
 
     def apply_patch(self, patch_path, patch_password):
         """
@@ -1214,8 +1199,26 @@ def import_live_attachments(kp_db, bw_vault, items, warnings):
         kp_db.items_to_entries(items, attachments, warnings)
 
 
+def validate_patch_output(patch_path, output_path):
+    if not patch_path:
+        return
+    patch_path = os.path.expanduser(patch_path)
+    output_path = os.path.expanduser(output_path)
+    same_path = os.path.realpath(patch_path) == os.path.realpath(output_path)
+    if not same_path:
+        try:
+            same_path = os.path.samefile(patch_path, output_path)
+        except FileNotFoundError:
+            pass
+    if same_path:
+        print("Patch and output must be different files.", file=sys.stderr)
+        sys.exit(1)
+
+
 def convert(params):
     """Main entrypoint for the script"""
+
+    validate_patch_output(params.get("patch"), params["output"])
 
     if params.get("input") == "-" and params.get("sync"):
         print("Cannot use --sync with stdin input.", file=sys.stderr)
@@ -1434,6 +1437,8 @@ def main():
     )
 
     args = parser.parse_args()
+
+    validate_patch_output(args.patch, args.output)
 
     if args.replace is False and os.path.exists(os.path.expanduser(args.output)):
         res = input(f"Output file {args.output} exists. Replace? (n/Y)")
