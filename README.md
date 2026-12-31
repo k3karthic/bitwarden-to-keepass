@@ -29,6 +29,10 @@ Item creation and revision dates are mapped to KeePass creation and modification
 times at whole-second precision, normalized to UTC. Invalid timestamps are not
 retained and produce a warning.
 
+`ZipExport` handles ZIP vault reading, attachment matching, and live item ID
+reconciliation. Live ZIP exports remain available until attachments are
+imported, then their temporary directory is removed.
+
 ### Drawbacks
 
 BitWarden supports many URLs for an entry while [PyKeePass][5] only supports a
@@ -189,9 +193,16 @@ You can use a local JSON or ZIP export (unencrypted) of the BitWarden vault.
 
 ## Testing
 
-Run unit tests using the following command,
+Run unit tests with the installed dependencies:
 
     $ python -m unittest
+
+Or use uv:
+
+    $ uv run python -m unittest
+
+Conversion tests use isolated environments and temporary directories; live
+Bitwarden CLI interactions are mocked.
 
 [1]: https://bitwarden.com/ "Bitwarden.com"
 [2]: https://keepass.info/ "Keepass"

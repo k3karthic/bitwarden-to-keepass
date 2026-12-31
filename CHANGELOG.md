@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.0.0] - 2026-12-28
+## [2.0.0] - 2027-01-01
 ### Added
 - Import Bitwarden custom fields.
 - Import attachments from unencrypted ZIP exports with `--include-attachments`.
@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Suppress warnings for item IDs, favorite flags, and HTTP authentication settings.
 - Warn when KeePassXC cannot use nonzero passkey counters; accept numeric and string zero without warning.
 - Identify affected entries and passkeys in incomplete-passkey and counter warnings.
+- Group ZIP export handling in `ZipExport` and simplify test fixtures without changing conversion behavior.
 
 ### Fixed
 - Preserve attachments, entry history, historical attachments, and timestamps when applying a KeePass patch.
