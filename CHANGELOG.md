@@ -4,6 +4,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2027-01-01
+### Added
+- Import Bitwarden custom fields.
+- Import attachments from unencrypted ZIP exports with `--include-attachments`.
+- Use the Bitwarden CLI to help disambiguate attachment owners when necessary.
+- Import password history into the primary KeePass entry and preserve unimportable records.
+- Map item creation and revision dates to KeePass timestamps.
+- Import live vault attachments with `--include-attachments` and preserve available attachment metadata.
+- Preserve additional passkey metadata in protected custom properties.
+
+### Changed
+- Warn and exit with status 2 when input data cannot be imported, including unread JSON keys.
+- Warn without changing the exit status when attachments are not requested.
+- Ignore empty unread JSON values and standard CLI object markers.
+- Ignore organization and collection associations, password revision dates, and reprompt settings.
+- Suppress warnings for item IDs, favorite flags, and HTTP authentication settings.
+- Warn when KeePassXC cannot use nonzero passkey counters; accept numeric and string zero without warning.
+- Identify affected entries and passkeys in incomplete-passkey and counter warnings.
+- Group ZIP export handling in `ZipExport` and simplify test fixtures without changing conversion behavior.
+
+### Fixed
+- Preserve attachments, entry history, historical attachments, and timestamps when applying a KeePass patch.
+- Reject patch and output paths that refer to the same file to prevent overwriting the patch.
+
 ## [1.1.1] - 2026-12-26
 ### Added
 - Support noninteractive Bitwarden login with `BW_EMAIL` and `BW_PASSWORD`.

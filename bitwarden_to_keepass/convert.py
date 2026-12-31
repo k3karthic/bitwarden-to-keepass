@@ -14,10 +14,16 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import uuid
+import zipfile
 from collections import Counter
+from contextlib import contextmanager
+from copy import deepcopy
+from datetime import datetime, timezone
 
 import pykeepass
+from pykeepass.entry import reserved_keys
 
 ##
 # Classes
@@ -181,6 +187,77 @@ class BitWarden:
             print(f"Received: {run_out.stdout}", file=sys.stderr)
             sys.exit(-1)
 
+    def attachment_filenames(self, item_id):
+        """Read attachment names for one exact item using an existing CLI session."""
+        try:
+            result = subprocess.run(
+                ["bw", "get", "item", item_id, "--nointeraction"],
+                capture_output=True,
+                check=True,
+                text=True,
+                env=self.env,
+                stdin=subprocess.DEVNULL,
+            )
+            item = json.loads(result.stdout)
+            if not isinstance(item, dict) or item.get("id") != item_id:
+                return None
+            if "attachments" not in item:
+                return None
+            attachments = item["attachments"]
+            if attachments is None:
+                return Counter()
+            if not isinstance(attachments, list):
+                return None
+            names = []
+            for attachment in attachments:
+                if not isinstance(attachment, dict) or not isinstance(
+                    attachment.get("fileName"), str
+                ):
+                    return None
+                names.append(attachment["fileName"])
+            return Counter(names)
+        except (
+            FileNotFoundError,
+            subprocess.CalledProcessError,
+            json.JSONDecodeError,
+        ) as err:
+            detail = type(err).__name__
+            if isinstance(err, subprocess.CalledProcessError):
+                detail += f" (exit status {err.returncode})"
+            elif isinstance(err, json.JSONDecodeError):
+                detail += f" (line {err.lineno}, column {err.colno})"
+            print(
+                f"Failed to read attachment metadata for item {item_id!r}: {detail}",
+                file=sys.stderr,
+            )
+            return None
+
+    def export_zip(self, output):
+        """Export the unlocked vault, including attachments, to a ZIP file."""
+        try:
+            subprocess.run(
+                [
+                    "bw",
+                    "export",
+                    "--format",
+                    "zip",
+                    "--output",
+                    output,
+                    "--nointeraction",
+                ],
+                capture_output=True,
+                check=True,
+                text=True,
+                env=self.env,
+                stdin=subprocess.DEVNULL,
+            )
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            print("Failed to export Bitwarden attachments as ZIP.", file=sys.stderr)
+            sys.exit(1)
+        if not os.path.isfile(output) or not zipfile.is_zipfile(output):
+            print("Bitwarden did not produce a valid ZIP export.", file=sys.stderr)
+            sys.exit(1)
+
     def export_json(self, output):
         """Export JSON vault"""
 
@@ -195,12 +272,15 @@ class BitWarden:
 class KeePassConvert:
     """Convert BitWarden items to KeePass entries"""
 
+    ATTACHMENT_METADATA = "BITWARDEN_ATTACHMENTS_METADATA"
     PASSKEY_TAG = "Passkey"
     PASSKEY_CREDENTIAL_ID = "KPEX_PASSKEY_CREDENTIAL_ID"
     PASSKEY_PRIVATE_KEY_PEM = "KPEX_PASSKEY_PRIVATE_KEY_PEM"
     PASSKEY_RELYING_PARTY = "KPEX_PASSKEY_RELYING_PARTY"
     PASSKEY_USERNAME = "KPEX_PASSKEY_USERNAME"
     PASSKEY_USER_HANDLE = "KPEX_PASSKEY_USER_HANDLE"
+    PASSKEY_METADATA_PREFIX = "BITWARDEN_PASSKEY_"
+    PASSWORD_HISTORY_UNIMPORTED = "BITWARDEN_PASSWORD_HISTORY_UNIMPORTED"
 
     def __init__(self, output, password):
         self.kp_db = pykeepass.create_database(output, password=password)
@@ -382,7 +462,23 @@ class KeePassConvert:
         credential_id = passkey.get("credentialId")
         rp_id = passkey.get("rpId")
 
-        if not key_value or not credential_id or not rp_id:
+        complete = bool(key_value and credential_id and rp_id)
+        converted_keys = (
+            {"keyValue", "credentialId", "rpId", "userName", "userHandle"}
+            if complete
+            else set()
+        )
+        for key, value in passkey.items():
+            if key not in converted_keys:
+                cls.__set_property(
+                    entry,
+                    cls.PASSKEY_METADATA_PREFIX + key,
+                    value,
+                    protect=True,
+                    encode_json=True,
+                )
+
+        if not complete:
             return
 
         username = (
@@ -393,19 +489,21 @@ class KeePassConvert:
         )
         user_handle = passkey.get("userHandle") or ""
 
-        entry.set_custom_property(cls.PASSKEY_USERNAME, username)
-        entry.set_custom_property(
+        cls.__set_property(entry, cls.PASSKEY_USERNAME, username)
+        cls.__set_property(
+            entry,
             cls.PASSKEY_CREDENTIAL_ID,
             cls.__bitwarden_credential_id_to_kp(credential_id),
             protect=True,
         )
-        entry.set_custom_property(
+        cls.__set_property(
+            entry,
             cls.PASSKEY_PRIVATE_KEY_PEM,
             cls.__bitwarden_key_to_pem(key_value),
             protect=True,
         )
-        entry.set_custom_property(cls.PASSKEY_RELYING_PARTY, rp_id)
-        entry.set_custom_property(cls.PASSKEY_USER_HANDLE, user_handle, protect=True)
+        cls.__set_property(entry, cls.PASSKEY_RELYING_PARTY, rp_id)
+        cls.__set_property(entry, cls.PASSKEY_USER_HANDLE, user_handle, protect=True)
 
         tags = list(entry.tags or [])
         if cls.PASSKEY_TAG not in tags:
@@ -437,6 +535,98 @@ class KeePassConvert:
         self.__apply_passkey(entry, passkey)
         return entry
 
+    @staticmethod
+    def __set_property(
+        entry,
+        name,
+        value,
+        *,
+        collision="overwrite",
+        encode_json=False,
+        protect=False,
+        avoid_reserved=False,
+    ):
+        if collision == "suffix":
+            base_name = name
+            suffix = 1
+            while (avoid_reserved and name in reserved_keys) or (
+                name in entry.custom_properties
+            ):
+                name = f"{base_name} ({suffix})"
+                suffix += 1
+        elif collision != "overwrite":
+            raise ValueError(f"Unknown property collision policy: {collision}")
+        if encode_json:
+            value = json.dumps(value, ensure_ascii=False)
+        entry.set_custom_property(name, value, protect=protect)
+
+    @staticmethod
+    def __apply_item_timestamps(entry, item, warnings):
+        for key, attribute in (("creationDate", "ctime"), ("revisionDate", "mtime")):
+            value = item.get(key)
+            if value is None or value == "" or value == [] or value == {}:
+                continue
+            try:
+                if not isinstance(value, str):
+                    raise ValueError
+                timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if timestamp.utcoffset() is None:
+                    raise ValueError
+                setattr(entry, attribute, timestamp.astimezone(timezone.utc))
+            except (ValueError, OverflowError):
+                warnings.add(
+                    "Some item timestamps could not be imported into KeePass timestamps."
+                )
+
+    @classmethod
+    def __apply_password_history(cls, entry, item, warnings):
+        history = item.get("passwordHistory")
+        if history is None or history == "" or history == [] or history == {}:
+            return
+
+        valid = []
+        unimported = []
+        if isinstance(history, list):
+            for record in history:
+                try:
+                    if not isinstance(record, dict) or not isinstance(
+                        record.get("password"), str
+                    ):
+                        raise ValueError
+                    date = record.get("lastUsedDate")
+                    if not isinstance(date, str):
+                        raise ValueError
+                    timestamp = datetime.fromisoformat(date.replace("Z", "+00:00"))
+                    if timestamp.utcoffset() is None:
+                        raise ValueError
+                    valid.append((timestamp.astimezone(timezone.utc), record))
+                except (ValueError, OverflowError):
+                    unimported.append(record)
+        else:
+            unimported = history
+
+        for timestamp, record in sorted(valid, key=lambda pair: pair[0]):
+            entry.save_history()
+            snapshot = entry.history[-1]
+            snapshot.password = record["password"]
+            snapshot.ctime = min(entry.ctime, timestamp) if entry.ctime else timestamp
+            snapshot.atime = timestamp
+            snapshot.mtime = timestamp
+
+        if unimported or not isinstance(history, list):
+            cls.__set_property(
+                entry,
+                cls.PASSWORD_HISTORY_UNIMPORTED,
+                unimported,
+                collision="suffix",
+                encode_json=True,
+                protect=True,
+            )
+            warnings.add(
+                "Some password history records were preserved as data "
+                "but could not be imported into KeePass history."
+            )
+
     def folders_to_groups(self, folders_list):
         """Create KeePass folder structure based on BitWarden folders"""
 
@@ -462,15 +652,17 @@ class KeePassConvert:
 
         self.groups = groups_dict
 
-    def items_to_entries(self, items_list):
+    def items_to_entries(self, items_list, attachments=None, warnings=None):
         """Convert BitWarden item to KeePass entry"""
 
         if self.groups is None:
             raise Exception("Run folders_to_groups before running items_to_entries")
 
+        attachments = attachments or {}
+        warnings = warnings if warnings is not None else set()
         seen_entries = Counter({})
 
-        for item in items_list:
+        for item_index, item in enumerate(items_list):
             group_id = "root"
             dest_group = self.kp_db.root_group
             if (
@@ -502,7 +694,31 @@ class KeePassConvert:
                     otp_value = f"otpauth://totp/{title}:{username}?secret={totp}"
 
             passkeys = self.__get_passkeys(item)
-            self.__add_entry(
+            for passkey_index, passkey in enumerate(passkeys, start=1):
+                identifier = (
+                    f"Passkey {passkey_index} in entry {title!r} "
+                    f"(item {item_index + 1}"
+                )
+                rp_id = passkey.get("rpId")
+                if isinstance(rp_id, str) and rp_id:
+                    identifier += f", rpId {rp_id!r}"
+                identifier += ")"
+                if passkey.get("counter") not in (None, "", 0, "0"):
+                    warnings.add(
+                        f"{identifier}: nonzero counter is stored as metadata, "
+                        "but KeePassXC does not use it."
+                    )
+                missing = [
+                    key
+                    for key in ("keyValue", "credentialId", "rpId")
+                    if not passkey.get(key)
+                ]
+                if missing and any(has_json_value(value) for value in passkey.values()):
+                    warnings.add(
+                        f"{identifier}: incomplete passkey (missing: "
+                        f"{', '.join(missing)}); data was stored as metadata."
+                    )
+            entry = self.__add_entry(
                 dest_group,
                 title,
                 username,
@@ -513,12 +729,71 @@ class KeePassConvert:
                 passkeys[0] if passkeys else None,
             )
 
+            attachment_metadata = item.get("attachments")
+            if attachment_metadata is not None and (
+                not isinstance(attachment_metadata, (str, list, dict))
+                or attachment_metadata
+            ):
+                self.__set_property(
+                    entry,
+                    self.ATTACHMENT_METADATA,
+                    attachment_metadata,
+                    protect=True,
+                    encode_json=True,
+                )
+
+            for field in item.get("fields") or []:
+                field_type = field.get("type", 0)
+                name = field.get("name") or "Unnamed field"
+                value = field.get("value")
+                if field_type == 3:
+                    linked_id = field.get("linkedId")
+                    link_data = {"linkedId": linked_id}
+                    if linked_id == 100:
+                        link_data["target"] = "username"
+                    elif linked_id == 101:
+                        link_data["target"] = "password"
+                    if value is not None:
+                        link_data["value"] = value
+                    value = link_data
+                    warnings.add(
+                        "Linked custom fields were stored as data, not live links."
+                    )
+                elif field_type not in (0, 1, 2):
+                    warnings.add("Unknown custom field types may not be preserved.")
+                if field_type != 3:
+                    if value is None:
+                        value = ""
+                    elif not isinstance(value, str):
+                        value = (
+                            str(value).lower()
+                            if isinstance(value, bool)
+                            else str(value)
+                        )
+                self.__set_property(
+                    entry,
+                    name,
+                    value,
+                    collision="suffix",
+                    encode_json=field_type == 3,
+                    protect=field_type not in (0, 2),
+                    avoid_reserved=True,
+                )
+
+            for archive_path, info, filename in attachments.get(item_index, []):
+                with zipfile.ZipFile(archive_path) as archive:
+                    binary_id = self.kp_db.add_binary(archive.read(info))
+                entry.add_attachment(binary_id, filename)
+
+            self.__apply_item_timestamps(entry, item, warnings)
+            self.__apply_password_history(entry, item, warnings)
+
             for passkey in passkeys[1:]:
                 seen_entries[seen_key] += 1
                 passkey_title = "".join(
                     (title, " (", str(seen_entries[seen_key] - 1), ")")
                 )
-                self.__add_entry(
+                passkey_entry = self.__add_entry(
                     dest_group,
                     passkey_title,
                     username,
@@ -528,6 +803,7 @@ class KeePassConvert:
                     otp_value,
                     passkey,
                 )
+                self.__apply_item_timestamps(passkey_entry, item, warnings)
 
     def apply_patch(self, patch_path, patch_password):
         """
@@ -581,12 +857,49 @@ class KeePassConvert:
             )
 
             for prop_key, prop_value in entry.custom_properties.items():
-                added_entry.set_custom_property(
+                self.__set_property(
+                    added_entry,
                     prop_key,
                     prop_value,
                     protect=entry.is_custom_property_protected(prop_key),
                 )
+            for attachment in entry.attachments:
+                binary_id = self.kp_db.add_binary(attachment.data)
+                added_entry.add_attachment(binary_id, attachment.filename)
+            for history_entry in entry.history:
+                copied = deepcopy(history_entry._element)
+                added_entry.save_history()
+                placeholder = added_entry.history[-1]._element
+                placeholder.getparent().replace(placeholder, copied)
+                copied_entry = added_entry.history[-1]
+                copied_entry.uuid = added_entry.uuid
+                source_attachments = patch_db.find_attachments(
+                    element=history_entry,
+                    filename=".*",
+                    regex=True,
+                    recursive=False,
+                    history=True,
+                )
+                target_attachments = self.kp_db.find_attachments(
+                    element=copied_entry,
+                    filename=".*",
+                    regex=True,
+                    recursive=False,
+                    history=True,
+                )
+                if not isinstance(source_attachments, list) or not isinstance(
+                    target_attachments, list
+                ):
+                    raise ValueError("Could not retrieve historical attachments")
+                if len(source_attachments) != len(target_attachments):
+                    raise ValueError("Historical attachment counts do not match")
+                for source, target in zip(source_attachments, target_attachments):
+                    target.id = self.kp_db.add_binary(source.data)
 
+            if entry.ctime is not None:
+                added_entry.ctime = entry.ctime
+            if entry.mtime is not None:
+                added_entry.mtime = entry.mtime
             print(f"  ADD: [{patch_group_name}] {entry.title} / {entry.username}")
             existing.add(key)
             added += 1
@@ -624,27 +937,352 @@ def parse_input_json(filename):
 
     if filename == "-":
         input_str = sys.stdin.read()
+    elif zipfile.is_zipfile(os.path.expanduser(filename)):
+        return ZipExport(filename).read_vault()
     else:
         with open(os.path.expanduser(filename), "r", encoding="utf-8") as fname:
             input_str = fname.read()
 
+    return parse_vault_json(input_str)
+
+
+def parse_vault_json(input_str):
     try:
         vault = json.loads(input_str)
         if vault["encrypted"] is True:
             print("Unsupported: exported json file is encrypted")
             sys.exit(-1)
     except json.decoder.JSONDecodeError as err:
-        print(err)
-        sys.exit(-1)
+        print(f"Failed to parse input JSON: {err}", file=sys.stderr)
+        sys.exit(1)
 
     return vault
+
+
+VAULT_JSON_KEYS = frozenset({"encrypted", "folders", "items"})
+FOLDER_JSON_KEYS = frozenset({"id", "name"})
+ITEM_JSON_KEYS = frozenset(
+    {
+        "name",
+        "id",
+        "type",
+        "favorite",
+        "folderId",
+        "organizationId",
+        "collectionIds",
+        "creationDate",
+        "revisionDate",
+        "reprompt",
+        "notes",
+        "fields",
+        "attachments",
+        "passwordHistory",
+    }
+)
+ITEM_TYPE_JSON_KEYS = {1: {"login"}, 3: {"card"}, 4: {"identity"}, 5: {"sshKey"}}
+FIELD_JSON_KEYS = frozenset({"name", "type", "value", "linkedId"})
+LOGIN_JSON_KEYS = frozenset(
+    {
+        "uris",
+        "username",
+        "password",
+        "totp",
+        "fido2Credentials",
+        "httpAuthenticationEnabled",
+        "passwordRevisionDate",
+    }
+)
+URI_JSON_KEYS = frozenset({"uri"})
+SSH_KEY_JSON_KEYS = frozenset({"privateKey", "publicKey", "keyFingerprint"})
+
+
+def has_json_value(value):
+    return value is not None and (
+        not isinstance(value, (str, list, dict)) or bool(value)
+    )
+
+
+def unread_json_keys(vault):
+    """Find non-empty JSON values which are not consumed by the converter."""
+    paths = set()
+
+    def check(obj, allowed, path):
+        if not isinstance(obj, dict):
+            return
+        for key in obj.keys() - allowed:
+            if has_json_value(obj[key]):
+                paths.add(f"{path}.{key}")
+
+    check(vault, VAULT_JSON_KEYS, "$")
+    for folder in vault.get("folders") or []:
+        check(
+            folder,
+            FOLDER_JSON_KEYS
+            | (
+                {"object"} if folder.get("object") in ("folder", "my-folder") else set()
+            ),
+            "$.folders[]",
+        )
+    for item in vault.get("items") or []:
+        check(
+            item,
+            ITEM_JSON_KEYS
+            | ({"object"} if item.get("object") == "item" else set())
+            | ITEM_TYPE_JSON_KEYS.get(item.get("type"), set()),
+            "$.items[]",
+        )
+        for field in item.get("fields") or []:
+            check(field, FIELD_JSON_KEYS, "$.items[].fields[]")
+            if has_json_value(field.get("linkedId")) and field.get("type") != 3:
+                paths.add("$.items[].fields[].linkedId")
+        if item.get("type") == 1:
+            login = item.get("login") or {}
+            check(login, LOGIN_JSON_KEYS, "$.items[].login")
+            for uri in login.get("uris") or []:
+                check(uri, URI_JSON_KEYS, "$.items[].login.uris[]")
+        if item.get("type") == 5:
+            check(
+                item.get("sshKey"),
+                SSH_KEY_JSON_KEYS,
+                "$.items[].sshKey",
+            )
+    return paths
+
+
+class ZipExport:
+    """Read ZIP exports and match their attachments to vault items."""
+
+    def __init__(self, filename):
+        self.filename = os.path.expanduser(filename)
+
+    @classmethod
+    @contextmanager
+    def from_live(cls, bw_vault):
+        with tempfile.TemporaryDirectory(prefix="bw2kp-") as temp_dir:
+            zip_path = os.path.join(temp_dir, "vault.zip")
+            print("Exporting attachments from Bitwarden...")
+            bw_vault.export_zip(zip_path)
+            yield cls(zip_path)
+
+    def read_vault(self):
+        with zipfile.ZipFile(self.filename) as archive:
+            try:
+                input_str = archive.read("data.json").decode("utf-8-sig")
+            except KeyError:
+                print("ZIP export does not contain data.json.", file=sys.stderr)
+                sys.exit(1)
+        return parse_vault_json(input_str)
+
+    def import_local(self, kp_db, items, include, warnings, bw_vault):
+        attachments = self.match_attachments(items, include, warnings, bw_vault)
+        if include:
+            self.verify_metadata(items, attachments, warnings)
+        kp_db.items_to_entries(items, attachments, warnings)
+
+    def index_attachments(self, include, warnings):
+        directories = {}
+        with zipfile.ZipFile(self.filename) as archive:
+            for info in archive.infolist():
+                if info.is_dir() or info.filename == "data.json":
+                    continue
+                if not info.filename.startswith("attachments/"):
+                    warnings.add(
+                        "Unrecognized files in the ZIP export were not imported."
+                    )
+                    continue
+                if not include:
+                    continue
+                relative = info.filename[len("attachments/") :]
+                item_name, separator, attachment_name = relative.rpartition("/")
+                if not separator or not attachment_name:
+                    warnings.add(
+                        "Some ZIP attachments could not be matched uniquely to an item."
+                    )
+                else:
+                    directories.setdefault(item_name, []).append(
+                        (info, attachment_name)
+                    )
+        return directories
+
+    def match_attachments(self, items, include, warnings, bw_vault):
+        """Match archive attachments by item name without extracting archive paths."""
+        attachments = {}
+        names = {}
+        for index, item in enumerate(items):
+            names.setdefault(item["name"], []).append(index)
+        directories = self.index_attachments(include, warnings)
+
+        candidates = {}
+        for directory in directories:
+            matches = set(names.get(directory, []))
+            base, separator, suffix = directory.rpartition("_")
+            if separator and suffix.isascii() and suffix.isdigit() and int(suffix) > 0:
+                matches.update(names.get(base, []))
+            candidates[directory] = matches
+
+        ambiguous = {
+            index
+            for matches in candidates.values()
+            if len(matches) > 1
+            for index in matches
+        }
+        metadata = {}
+        for index in ambiguous:
+            item_id = items[index].get("id")
+            metadata[index] = (
+                bw_vault.attachment_filenames(item_id)
+                if isinstance(item_id, str) and item_id
+                else None
+            )
+        if any(value is None for value in metadata.values()):
+            warnings.add(
+                "Could not read live Bitwarden attachment metadata; "
+                "check item IDs and the BW_SESSION environment variable."
+            )
+
+        possible = {}
+        for directory, matches in candidates.items():
+            if len(matches) > 1 and all(
+                metadata[index] is not None for index in matches
+            ):
+                filenames = Counter(name for _, name in directories[directory])
+                possible[directory] = {
+                    index for index in matches if metadata[index] == filenames
+                }
+            else:
+                possible[directory] = matches
+
+        occurrences = Counter(
+            index for matches in possible.values() for index in matches
+        )
+        for directory, files in directories.items():
+            matches = possible[directory]
+            if len(matches) != 1 or occurrences[next(iter(matches))] != 1:
+                warnings.add(
+                    "Some ZIP attachments could not be matched uniquely to an item."
+                )
+                continue
+            index = next(iter(matches))
+            attachments[index] = [(self.filename, info, name) for info, name in files]
+        return attachments
+
+    @staticmethod
+    def verify_metadata(items, attachments, warnings):
+        """Warn when provided attachment metadata does not match imported ZIP files."""
+        for index, item in enumerate(items):
+            metadata = item.get("attachments")
+            if metadata is None:
+                continue
+            if not isinstance(metadata, list) or any(
+                not isinstance(attachment, dict)
+                or not isinstance(attachment.get("fileName"), str)
+                for attachment in metadata
+            ):
+                warnings.add("Some ZIP attachment metadata could not be verified.")
+                continue
+            expected = Counter(attachment["fileName"] for attachment in metadata)
+            actual = Counter(name for _, _, name in attachments.get(index, []))
+            if expected != actual:
+                warnings.add("Some ZIP attachments do not match their metadata.")
+
+    @classmethod
+    def import_live(cls, kp_db, bw_vault, items, warnings):
+        """Use ZIP item IDs to associate exported attachments with live items."""
+        with cls.from_live(bw_vault) as zip_export:
+            zip_items = zip_export.read_vault()["items"]
+            zip_attachments = zip_export.match_attachments(
+                zip_items, True, warnings, bw_vault
+            )
+            attachments = cls.match_live_items(
+                zip_items, zip_attachments, items, warnings
+            )
+            cls.verify_live_metadata(items, attachments, warnings)
+            kp_db.items_to_entries(items, attachments, warnings)
+
+    @staticmethod
+    def match_live_items(zip_items, zip_attachments, items, warnings):
+        live_ids = Counter(item.get("id") for item in items if item.get("id"))
+        zip_ids = Counter(item.get("id") for item in zip_items if item.get("id"))
+        live_indices = {
+            item["id"]: index
+            for index, item in enumerate(items)
+            if item.get("id") and live_ids[item["id"]] == 1
+        }
+        attachments = {}
+        for zip_index, files in zip_attachments.items():
+            item_id = zip_items[zip_index].get("id")
+            if not item_id or zip_ids[item_id] != 1 or item_id not in live_indices:
+                warnings.add("Some ZIP attachments could not be matched by item ID.")
+                continue
+            attachments[live_indices[item_id]] = files
+
+        if any(
+            not item.get("id")
+            or item["id"] not in live_indices
+            or zip_ids[item["id"]] != 1
+            for item in zip_items
+        ):
+            warnings.add("Some ZIP items could not be matched to the live vault.")
+        return attachments
+
+    @staticmethod
+    def verify_live_metadata(items, attachments, warnings):
+        for index, item in enumerate(items):
+            if "attachments" not in item:
+                warnings.add("Some live attachment metadata could not be verified.")
+                continue
+            live_attachments = item.get("attachments") or []
+            if not isinstance(live_attachments, list) or any(
+                not isinstance(attachment, dict)
+                or not isinstance(attachment.get("fileName"), str)
+                for attachment in live_attachments
+            ):
+                warnings.add("Some live attachment metadata could not be verified.")
+                continue
+            expected = Counter(
+                attachment["fileName"] for attachment in live_attachments
+            )
+            actual = Counter(name for _, _, name in attachments.get(index, []))
+            if expected != actual:
+                warnings.add(
+                    "Some live vault attachments were not found in the ZIP export."
+                )
+
+
+def validate_patch_output(patch_path, output_path):
+    if not patch_path:
+        return
+    patch_path = os.path.expanduser(patch_path)
+    output_path = os.path.expanduser(output_path)
+    same_path = os.path.realpath(patch_path) == os.path.realpath(output_path)
+    if not same_path:
+        try:
+            same_path = os.path.samefile(patch_path, output_path)
+        except FileNotFoundError:
+            pass
+    if same_path:
+        print("Patch and output must be different files.", file=sys.stderr)
+        sys.exit(1)
 
 
 def convert(params):
     """Main entrypoint for the script"""
 
+    validate_patch_output(params.get("patch"), params["output"])
+
     if params.get("input") == "-" and params.get("sync"):
         print("Cannot use --sync with stdin input.", file=sys.stderr)
+        sys.exit(1)
+
+    input_path = params.get("input")
+    if (
+        params.get("include_attachments")
+        and input_path is not None
+        and (
+            input_path == "-" or not zipfile.is_zipfile(os.path.expanduser(input_path))
+        )
+    ):
+        print("--include-attachments requires a ZIP input file.", file=sys.stderr)
         sys.exit(1)
 
     password_from_env = False
@@ -690,7 +1328,8 @@ def convert(params):
     print("")
 
     kp_db = KeePassConvert(params["output"], kp_password)
-    bw_vault = BitWarden(parse_input_json(params["input"]) or None, password)
+    vault = parse_input_json(params["input"])
+    bw_vault = BitWarden(vault or None, password)
 
     if params.get("input") is None:
         email = os.environ.get("BW_EMAIL")
@@ -704,10 +1343,29 @@ def convert(params):
         bw_vault.sync()
 
     print("Fetching folders...")
-    kp_db.folders_to_groups(bw_vault.fetch_bitwarden_folders())
+    folders = bw_vault.fetch_bitwarden_folders()
+    kp_db.folders_to_groups(folders)
 
     print("Fetching items...")
-    kp_db.items_to_entries(bw_vault.fetch_bitwarden_items())
+    items = bw_vault.fetch_bitwarden_items()
+    warnings = set()
+    unread = unread_json_keys(
+        vault if vault is not None else {"folders": folders, "items": items}
+    )
+    if unread:
+        warnings.add("Unread JSON keys: " + ", ".join(sorted(unread)))
+    if (
+        input_path
+        and input_path != "-"
+        and zipfile.is_zipfile(os.path.expanduser(input_path))
+    ):
+        ZipExport(input_path).import_local(
+            kp_db, items, params.get("include_attachments", False), warnings, bw_vault
+        )
+    elif input_path is None and params.get("include_attachments"):
+        ZipExport.import_live(kp_db, bw_vault, items, warnings)
+    else:
+        kp_db.items_to_entries(items, {}, warnings)
 
     print("")
 
@@ -736,6 +1394,18 @@ def convert(params):
     if len(params["json"]) > 0:
         bw_vault.export_json(params["json"])
 
+    if not params.get("include_attachments"):
+        print(
+            "Warning: attachments are not included; use --include-attachments "
+            "with a live vault or ZIP export to import them.",
+            file=sys.stderr,
+        )
+    for warning in sorted(warnings):
+        print(f"Warning: {warning}", file=sys.stderr)
+    if warnings:
+        print("Warning: the KeePass database may have missing data.", file=sys.stderr)
+    return 2 if warnings else 0
+
 
 ##
 # Main
@@ -749,7 +1419,7 @@ def main():
         "-i",
         "--input",
         required=False,
-        help="BitWarden unencrypted JSON file. Use '-' for stdin.",
+        help="BitWarden unencrypted JSON or ZIP export. Use '-' for JSON on stdin.",
     )
 
     parser.add_argument("-o", "--output", required=True, help="Output kdbx file path")
@@ -782,6 +1452,12 @@ def main():
     )
 
     parser.add_argument(
+        "--include-attachments",
+        action="store_true",
+        help="Import attachments from a live vault or ZIP export (can be very large)",
+    )
+
+    parser.add_argument(
         "-p",
         "--patch",
         required=False,
@@ -805,12 +1481,14 @@ def main():
 
     args = parser.parse_args()
 
+    validate_patch_output(args.patch, args.output)
+
     if args.replace is False and os.path.exists(os.path.expanduser(args.output)):
         res = input(f"Output file {args.output} exists. Replace? (n/Y)")
         if res not in ["Y", "y"]:
             sys.exit()
 
-    convert(vars(args))
+    sys.exit(convert(vars(args)))
 
 
 if __name__ == "__main__":
