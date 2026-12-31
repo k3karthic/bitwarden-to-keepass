@@ -40,7 +40,7 @@ def validate_keepass(self):
     """Validate if the KeePass database has all the necessary entries"""
 
     # Load KeePass
-    kpo = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+    kpo = self.database()
 
     # Validate folder1 group
     folder1 = kpo.find_groups(name="folder1", first=True)
@@ -81,130 +81,119 @@ def validate_keepass(self):
 ##
 
 
-class InteractiveTest(unittest.TestCase):
+class ConversionTestCase(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.output = os.path.join(self.temp.name, "output.kdbx")
+        self.input = os.path.join(self.temp.name, "input.json")
+        environment = patch.dict(
+            os.environ, {"BITWARDEN_PASS": __MASTER_PASS__}, clear=True
+        )
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    @staticmethod
+    def resource(name):
+        return os.path.join(os.path.dirname(__file__), "resources", name)
+
+    def convert_file(self, input_path, **options):
+        return convert.convert(
+            {"sync": False, "input": input_path, "output": self.output, "json": ""}
+            | options
+        )
+
+    def database(self, password=__MASTER_PASS__):
+        return pykeepass.PyKeePass(self.output, password=password)
+
+    def entry(self, title="example"):
+        return cast(Entry, self.database().find_entries(title=title, first=True))
+
+    def write_vault(self, vault):
+        with open(self.input, "w", encoding="utf-8") as handle:
+            json.dump(vault, handle)
+        return self.input
+
+    @staticmethod
+    def write_zip_export(path, vault, files):
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("data.json", json.dumps(vault))
+            for name, data in files.items():
+                archive.writestr(name, data)
+        return path
+
+    @staticmethod
+    def passkey(**overrides):
+        return {
+            "credentialId": "a3e15f8b-27c1-42ae-90cf-a615ad87854f",
+            "keyValue": "a2V5",
+            "rpId": "example.com",
+        } | overrides
+
+    def convert_captured(self, input_path, **options):
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            status = self.convert_file(input_path, **options)
+        return status, stderr.getvalue()
+
+
+class InteractiveTest(ConversionTestCase):
     """Test if convert.py can handle password submitted from stdin"""
 
     def setUp(self):
+        super().setUp()
         os.environ.pop("BITWARDEN_PASS", None)
-        os.environ.pop("BW_PASSWORD", None)
-        os.environ.pop("BW_EMAIL", None)
-
-        _, output = tempfile.mkstemp()
-        self.output = output
 
     @patch("getpass.getpass", create=True)
     def test_convert(self, getpass_func):
         """Entrypoint for test case"""
 
-        input_file = os.path.join(os.path.dirname(__file__), "resources", "test.json")
         getpass_func.return_value = __MASTER_PASS__
-
-        convert.convert(
-            {"sync": False, "input": input_file, "output": self.output, "json": ""}
-        )
-
+        self.convert_file(self.resource("test.json"))
         validate_keepass(self)
 
-    def tearDown(self):
-        if os.path.exists(self.output):
-            os.unlink(self.output)
 
-
-class KpPasswordTest(unittest.TestCase):
+class KpPasswordTest(ConversionTestCase):
     """Test if convert.py encrypts the database with KP_PASSWORD when it is set"""
 
     def setUp(self):
-        os.environ.pop("BW_PASSWORD", None)
-        os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
+        super().setUp()
         os.environ["KP_PASSWORD"] = "654321"
-
-        _, output = tempfile.mkstemp()
-        self.output = output
 
     def test_convert(self):
         """Entrypoint for test case"""
-
-        input_file = os.path.join(os.path.dirname(__file__), "resources", "test.json")
-
-        convert.convert(
-            {"sync": False, "input": input_file, "output": self.output, "json": ""}
-        )
-
-        kpo = pykeepass.PyKeePass(self.output, password="654321")
+        self.convert_file(self.resource("test.json"))
+        kpo = self.database(password="654321")
         pass1 = kpo.find_entries(title="pass1", first=True)
         self.assertIsNotNone(pass1)
 
         with self.assertRaises(Exception):
             pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
 
-    def tearDown(self):
-        os.environ.pop("KP_PASSWORD", None)
-        if os.path.exists(self.output):
-            os.unlink(self.output)
 
-
-class NonInteractiveTest(unittest.TestCase):
+class NonInteractiveTest(ConversionTestCase):
     """Test if convert.py can handle password defined in the BITWARDEN_PASS environment variable"""
-
-    def setUp(self):
-        os.environ.pop("BW_PASSWORD", None)
-        os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
-
-        _, output = tempfile.mkstemp()
-        self.output = output
 
     def test_convert(self):
         """Entrypoint for test case"""
-
-        input_file = os.path.join(os.path.dirname(__file__), "resources", "test.json")
-
-        convert.convert(
-            {"sync": False, "input": input_file, "output": self.output, "json": ""}
-        )
-
+        self.convert_file(self.resource("test.json"))
         validate_keepass(self)
 
-    def tearDown(self):
-        if os.path.exists(self.output):
-            os.unlink(self.output)
 
-
-class StdinTest(unittest.TestCase):
+class StdinTest(ConversionTestCase):
     """Test if convert.py can handle json from stdin"""
-
-    def setUp(self):
-        os.environ.pop("BW_PASSWORD", None)
-        os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
-
-        _, output = tempfile.mkstemp()
-        self.output = output
 
     @patch("sys.stdin", create=True)
     def test_convert(self, stdin_mock):
         """Entrypoint for test case"""
 
-        input_file = os.path.join(os.path.dirname(__file__), "resources", "test.json")
-        with open(input_file, "r", encoding="utf-8") as f_handle:
+        with open(self.resource("test.json"), "r", encoding="utf-8") as f_handle:
             stdin_mock.read.return_value = f_handle.read()
-
-        convert.convert(
-            {"sync": False, "input": "-", "output": self.output, "json": ""}
-        )
-
+        self.convert_file("-")
         validate_keepass(self)
 
-    def tearDown(self):
-        if os.path.exists(self.output):
-            os.unlink(self.output)
 
-
-class StdinSyncFailTest(unittest.TestCase):
+class StdinSyncFailTest(ConversionTestCase):
     """Test that using --sync with stdin input fails"""
-
-    def setUp(self):
-        os.environ.pop("BW_PASSWORD", None)
-        os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
-        _, self.output = tempfile.mkstemp()
 
     def test_convert_fails(self):
         """Test that convert() exits when --sync and --input - are used"""
@@ -213,34 +202,17 @@ class StdinSyncFailTest(unittest.TestCase):
             convert.convert(params)
         self.assertEqual(cm.exception.code, 1)
 
-    def tearDown(self):
-        if os.path.exists(self.output):
-            os.unlink(self.output)
 
-
-class DuplicateTest(unittest.TestCase):
+class DuplicateTest(ConversionTestCase):
     """Test if convert.py can handle multiple entries with the same title and username"""
-
-    def setUp(self):
-        os.environ.pop("BW_PASSWORD", None)
-        os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
-
-        _, output = tempfile.mkstemp()
-        self.output = output
 
     def test_convert(self):
         """Entrypoint for test case"""
 
-        input_file = os.path.join(
-            os.path.dirname(__file__), "resources", "test_duplicate.json"
-        )
-
-        convert.convert(
-            {"sync": False, "input": input_file, "output": self.output, "json": ""}
-        )
+        self.convert_file(self.resource("test_duplicate.json"))
 
         # Load KeePass
-        kpo = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+        kpo = self.database()
 
         # Validate folder2 group
         folder2 = kpo.find_groups(name="folder2", first=True)
@@ -257,35 +229,15 @@ class DuplicateTest(unittest.TestCase):
         self.assertEqual(pass1_.password, "123458")
         self.assertEqual(pass1_.url, "https://localhost3")
 
-    def tearDown(self):
-        if os.path.exists(self.output):
-            os.unlink(self.output)
 
-
-class ExportTest(unittest.TestCase):
+class ExportTest(ConversionTestCase):
     """Test if convert.py can handle password submitted from stdin"""
-
-    def setUp(self):
-        os.environ.pop("BW_PASSWORD", None)
-        os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
-
-        _, output = tempfile.mkstemp()
-        self.output = output
 
     def test_convert(self):
         """Entrypoint for test case"""
 
-        input_file = os.path.join(os.path.dirname(__file__), "resources", "test.json")
-        _, json_output = tempfile.mkstemp()
-
-        convert.convert(
-            {
-                "sync": False,
-                "input": input_file,
-                "output": self.output,
-                "json": json_output,
-            }
-        )
+        json_output = os.path.join(self.temp.name, "export.json")
+        self.convert_file(self.resource("test.json"), json=json_output)
 
         self.assertTrue(os.path.exists(json_output))
         with open(os.path.expanduser(json_output), "r", encoding="utf-8") as f_handle:
@@ -312,34 +264,17 @@ class ExportTest(unittest.TestCase):
             "otpauth://totp/totp test:username@example.com?secret=XY7MXDNK5ZEKJT4Y",
         )
 
-    def tearDown(self):
-        if os.path.exists(self.output):
-            os.unlink(self.output)
 
-
-class NoFolderTest(unittest.TestCase):
+class NoFolderTest(ConversionTestCase):
     """Test if convert.py can handle vault with no folders"""
-
-    def setUp(self):
-        os.environ.pop("BW_PASSWORD", None)
-        os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
-
-        _, output = tempfile.mkstemp()
-        self.output = output
 
     def test_convert(self):
         """Entrypoint for test case"""
 
-        input_file = os.path.join(
-            os.path.dirname(__file__), "resources", "test_no_folders.json"
-        )
-
-        convert.convert(
-            {"sync": False, "input": input_file, "output": self.output, "json": ""}
-        )
+        self.convert_file(self.resource("test_no_folders.json"))
 
         # Load KeePass
-        kpo = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+        kpo = self.database()
 
         pass1 = kpo.find_entries(title="totp test", first=True)
         self.assertIsNotNone(pass1)
@@ -348,33 +283,15 @@ class NoFolderTest(unittest.TestCase):
         self.assertEqual(pass1.password, "testpasword!")
         self.assertEqual(pass1.url, "https://account.proton.me/login")
 
-    def tearDown(self):
-        if os.path.exists(self.output):
-            os.unlink(self.output)
 
-
-class PasskeyTest(unittest.TestCase):
+class PasskeyTest(ConversionTestCase):
     """Test if Bitwarden passkeys are imported as KeePassXC attributes"""
-
-    def setUp(self):
-        os.environ.pop("BW_PASSWORD", None)
-        os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
-
-        _, output = tempfile.mkstemp()
-        self.output = output
 
     def test_convert(self):
         """Entrypoint for test case"""
 
-        input_file = os.path.join(
-            os.path.dirname(__file__), "resources", "test_passkey.json"
-        )
-
-        convert.convert(
-            {"sync": False, "input": input_file, "output": self.output, "json": ""}
-        )
-
-        kpo = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+        self.convert_file(self.resource("test_passkey.json"))
+        kpo = self.database()
         entry = kpo.find_entries(title="webauthn.io", first=True)
         self.assertIsNotNone(entry)
 
@@ -438,18 +355,8 @@ class PasskeyTest(unittest.TestCase):
                 )
                 self.assertEqual(passkey_private_key_pem, private_key_pem)
 
-    def tearDown(self):
-        if os.path.exists(self.output):
-            os.unlink(self.output)
 
-
-class PasskeyMetadataTest(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.output = os.path.join(self.temp.name, "output.kdbx")
-        self.input = os.path.join(self.temp.name, "input.json")
-
+class PasskeyMetadataTest(ConversionTestCase):
     def convert_passkeys(self, passkeys):
         vault = {
             "encrypted": False,
@@ -462,32 +369,10 @@ class PasskeyMetadataTest(unittest.TestCase):
                 }
             ],
         }
-        with open(self.input, "w", encoding="utf-8") as handle:
-            json.dump(vault, handle)
-        with (
-            patch.dict(os.environ, {"BITWARDEN_PASS": __MASTER_PASS__}, clear=True),
-            patch("sys.stderr", new_callable=io.StringIO) as stderr,
-        ):
-            status = convert.convert(
-                {"sync": False, "input": self.input, "output": self.output, "json": ""}
-            )
-        return status, stderr.getvalue()
-
-    def entry(self, title):
-        return cast(
-            Entry,
-            pykeepass.PyKeePass(self.output, password=__MASTER_PASS__).find_entries(
-                title=title, first=True
-            ),
-        )
+        return self.convert_captured(self.write_vault(vault))
 
     def test_metadata_preserved_per_passkey_and_counter_warning(self):
-        base = {
-            "credentialId": "a3e15f8b-27c1-42ae-90cf-a615ad87854f",
-            "keyValue": "a2V5",
-            "rpId": "example.com",
-            "userName": "username",
-        }
+        base = self.passkey(userName="username")
         metadata = {
             "counter": 5,
             "keyAlgorithm": "ECDSA",
@@ -545,11 +430,7 @@ class PasskeyMetadataTest(unittest.TestCase):
         self.assertNotIn("Passkey", entry.tags)
 
     def test_zero_counter_does_not_trigger_data_loss_warning(self):
-        passkey = {
-            "credentialId": "a3e15f8b-27c1-42ae-90cf-a615ad87854f",
-            "keyValue": "a2V5",
-            "rpId": "example.com",
-        }
+        passkey = self.passkey()
         for counter in (0, "0"):
             with self.subTest(counter=counter):
                 status, warnings = self.convert_passkeys(
@@ -565,12 +446,7 @@ class PasskeyMetadataTest(unittest.TestCase):
                 self.assertEqual(json.loads(value), counter)
 
     def test_warnings_identify_each_affected_passkey(self):
-        complete = {
-            "credentialId": "a3e15f8b-27c1-42ae-90cf-a615ad87854f",
-            "keyValue": "a2V5",
-            "rpId": "example.com",
-            "counter": 0,
-        }
+        complete = self.passkey(counter=0)
         status, warnings = self.convert_passkeys(
             [
                 complete,
@@ -595,12 +471,9 @@ class PasskeyMetadataTest(unittest.TestCase):
         self.assertNotIn(complete["credentialId"], warnings)
 
 
-class PasswordHistoryTest(unittest.TestCase):
+class PasswordHistoryTest(ConversionTestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.output = os.path.join(self.temp.name, "output.kdbx")
-        self.input = os.path.join(self.temp.name, "input.json")
+        super().setUp()
         self.item = {
             "name": "example",
             "type": 1,
@@ -615,24 +488,7 @@ class PasswordHistoryTest(unittest.TestCase):
         }
 
     def run_convert(self):
-        with open(self.input, "w", encoding="utf-8") as handle:
-            json.dump(self.vault, handle)
-        with (
-            patch.dict(os.environ, {"BITWARDEN_PASS": __MASTER_PASS__}, clear=True),
-            patch("sys.stderr", new_callable=io.StringIO) as stderr,
-        ):
-            status = convert.convert(
-                {"input": self.input, "output": self.output, "sync": False, "json": ""}
-            )
-        return status, stderr.getvalue()
-
-    def entry(self):
-        return cast(
-            Entry,
-            pykeepass.PyKeePass(self.output, password=__MASTER_PASS__).find_entries(
-                title="example", first=True
-            ),
-        )
+        return self.convert_captured(self.write_vault(self.vault))
 
     def test_password_history_roundtrip(self):
         self.item["creationDate"] = "2020-01-01T00:00:00Z"
@@ -709,15 +565,11 @@ class PasswordHistoryTest(unittest.TestCase):
         self.item["passwordHistory"] = [
             {"password": "old-password", "lastUsedDate": "2024-01-01T00:00:00Z"}
         ]
-        passkey = {
-            "credentialId": "a3e15f8b-27c1-42ae-90cf-a615ad87854f",
-            "keyValue": "a2V5",
-            "rpId": "example.com",
-        }
+        passkey = self.passkey()
         self.item["login"]["fido2Credentials"] = [passkey, passkey, passkey]
         status, warning = self.run_convert()
         self.assertEqual(status, 0, warning)
-        database = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+        database = self.database()
         for title in ("example", "example (1)", "example (2)"):
             entry = cast(Entry, database.find_entries(title=title, first=True))
             expected_history = ["old-password"] if title == "example" else []
@@ -729,16 +581,12 @@ class PasswordHistoryTest(unittest.TestCase):
 
     def test_unimported_history_is_only_preserved_on_primary_entry(self):
         self.item["passwordHistory"] = [{"password": "no-date"}]
-        passkey = {
-            "credentialId": "a3e15f8b-27c1-42ae-90cf-a615ad87854f",
-            "keyValue": "a2V5",
-            "rpId": "example.com",
-        }
+        passkey = self.passkey()
         self.item["login"]["fido2Credentials"] = [passkey, passkey]
         status, warning = self.run_convert()
         self.assertEqual(status, 2)
         self.assertIn("could not be imported into KeePass history", warning)
-        database = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+        database = self.database()
         primary = cast(Entry, database.find_entries(title="example", first=True))
         additional = cast(Entry, database.find_entries(title="example (1)", first=True))
         value = primary.get_custom_property("BITWARDEN_PASSWORD_HISTORY_UNIMPORTED")
@@ -812,20 +660,23 @@ class PasswordHistoryTest(unittest.TestCase):
 class TestSSHKeyConversion(unittest.TestCase):
     """Test conversion of Bitwarden SSH key items"""
 
+    def convert_ssh(self, name, notes, *, omit=(), empty=False):
+        ssh_key = {
+            "privateKey": "PRIVATE_KEY_DATA",
+            "publicKey": "PUBLIC_KEY_DATA",
+            "keyFingerprint": "FINGERPRINT_DATA",
+        }
+        if empty:
+            ssh_key.clear()
+        for key in omit:
+            ssh_key.pop(key)
+        item = {"name": name, "type": 5, "notes": notes, "sshKey": ssh_key}
+        return getattr(convert.KeePassConvert, "_KeePassConvert__item_to_entry")(item)
+
     def test_full_ssh_key(self):
         """Tests conversion of a standard SSH key item."""
-        item = {
-            "name": "test_ssh",
-            "type": 5,
-            "notes": "Initial notes.",
-            "sshKey": {
-                "privateKey": "PRIVATE_KEY_DATA",
-                "publicKey": "PUBLIC_KEY_DATA",
-                "keyFingerprint": "FINGERPRINT_DATA",
-            },
-        }
-        title, username, password, url, notes, totp = (
-            convert.KeePassConvert._KeePassConvert__item_to_entry(item)
+        title, username, password, url, notes, totp = self.convert_ssh(
+            "test_ssh", "Initial notes."
         )
         self.assertEqual(title, "test_ssh - SSH Key")
         self.assertEqual(username, "")
@@ -839,18 +690,8 @@ class TestSSHKeyConversion(unittest.TestCase):
 
     def test_ssh_key_no_notes(self):
         """Tests conversion of an SSH key item with no initial notes."""
-        item = {
-            "name": "test_ssh_no_notes",
-            "type": 5,
-            "notes": None,
-            "sshKey": {
-                "privateKey": "PRIVATE_KEY_DATA",
-                "publicKey": "PUBLIC_KEY_DATA",
-                "keyFingerprint": "FINGERPRINT_DATA",
-            },
-        }
-        title, username, password, url, notes, totp = (
-            convert.KeePassConvert._KeePassConvert__item_to_entry(item)
+        title, username, password, url, notes, totp = self.convert_ssh(
+            "test_ssh_no_notes", None
         )
         self.assertEqual(title, "test_ssh_no_notes - SSH Key")
         self.assertEqual(password, "PRIVATE_KEY_DATA")
@@ -859,17 +700,8 @@ class TestSSHKeyConversion(unittest.TestCase):
 
     def test_ssh_key_missing_public_key(self):
         """Tests conversion of an SSH key item missing a public key."""
-        item = {
-            "name": "test_ssh_no_public",
-            "type": 5,
-            "notes": "Some notes.",
-            "sshKey": {
-                "privateKey": "PRIVATE_KEY_DATA",
-                "keyFingerprint": "FINGERPRINT_DATA",
-            },
-        }
-        title, username, password, url, notes, totp = (
-            convert.KeePassConvert._KeePassConvert__item_to_entry(item)
+        title, username, password, url, notes, totp = self.convert_ssh(
+            "test_ssh_no_public", "Some notes.", omit=("publicKey",)
         )
         self.assertEqual(title, "test_ssh_no_public - SSH Key")
         self.assertEqual(password, "PRIVATE_KEY_DATA")
@@ -878,17 +710,8 @@ class TestSSHKeyConversion(unittest.TestCase):
 
     def test_ssh_key_missing_fingerprint(self):
         """Tests conversion of an SSH key item missing a fingerprint."""
-        item = {
-            "name": "test_ssh_no_fingerprint",
-            "type": 5,
-            "notes": "Some notes.",
-            "sshKey": {
-                "privateKey": "PRIVATE_KEY_DATA",
-                "publicKey": "PUBLIC_KEY_DATA",
-            },
-        }
-        title, username, password, url, notes, totp = (
-            convert.KeePassConvert._KeePassConvert__item_to_entry(item)
+        title, username, password, url, notes, totp = self.convert_ssh(
+            "test_ssh_no_fingerprint", "Some notes.", omit=("keyFingerprint",)
         )
         self.assertEqual(title, "test_ssh_no_fingerprint - SSH Key")
         self.assertEqual(password, "PRIVATE_KEY_DATA")
@@ -897,17 +720,8 @@ class TestSSHKeyConversion(unittest.TestCase):
 
     def test_ssh_key_missing_private_key(self):
         """Tests conversion of an SSH key item missing a private key."""
-        item = {
-            "name": "test_ssh_no_private",
-            "type": 5,
-            "notes": "Some notes.",
-            "sshKey": {
-                "publicKey": "PUBLIC_KEY_DATA",
-                "keyFingerprint": "FINGERPRINT_DATA",
-            },
-        }
-        title, username, password, url, notes, totp = (
-            convert.KeePassConvert._KeePassConvert__item_to_entry(item)
+        title, username, password, url, notes, totp = self.convert_ssh(
+            "test_ssh_no_private", "Some notes.", omit=("privateKey",)
         )
         self.assertEqual(title, "test_ssh_no_private - SSH Key")
         self.assertEqual(password, "")
@@ -918,25 +732,17 @@ class TestSSHKeyConversion(unittest.TestCase):
 
     def test_ssh_key_empty_sshkey_object(self):
         """Tests conversion of an SSH key item with an empty sshKey object."""
-        item = {
-            "name": "test_ssh_empty",
-            "type": 5,
-            "notes": "Some notes.",
-            "sshKey": {},
-        }
-        title, username, password, url, notes, totp = (
-            convert.KeePassConvert._KeePassConvert__item_to_entry(item)
+        title, username, password, url, notes, totp = self.convert_ssh(
+            "test_ssh_empty", "Some notes.", empty=True
         )
         self.assertEqual(title, "test_ssh_empty - SSH Key")
         self.assertEqual(password, "")
         self.assertEqual(notes, "Some notes.")
 
 
-class FieldsAndAttachmentsTest(unittest.TestCase):
+class FieldsAndAttachmentsTest(ConversionTestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.output = os.path.join(self.temp.name, "output.kdbx")
+        super().setUp()
         self.vault = {
             "encrypted": False,
             "folders": [],
@@ -957,45 +763,17 @@ class FieldsAndAttachmentsTest(unittest.TestCase):
         }
 
     def write_json(self):
-        path = os.path.join(self.temp.name, "input.json")
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(self.vault, handle)
-        return path
+        return self.write_vault(self.vault)
 
     def write_zip(self, files=None):
-        path = os.path.join(self.temp.name, "input.zip")
-        with zipfile.ZipFile(path, "w") as archive:
-            archive.writestr("data.json", json.dumps(self.vault))
-            for name, data in (files or {}).items():
-                archive.writestr(name, data)
-        return path
+        return self.write_zip_export(
+            os.path.join(self.temp.name, "input.zip"), self.vault, files or {}
+        )
 
     def run_convert(self, path, include=False, session=None):
-        env = {"BITWARDEN_PASS": __MASTER_PASS__}
-        if session is not None:
-            env["BW_SESSION"] = session
-        with (
-            patch.dict(os.environ, env, clear=True),
-            patch("sys.stderr", new_callable=io.StringIO) as stderr,
-        ):
-            status = convert.convert(
-                {
-                    "sync": False,
-                    "input": path,
-                    "output": self.output,
-                    "json": "",
-                    "include_attachments": include,
-                }
-            )
-        return status, stderr.getvalue()
-
-    def entry(self) -> Entry:
-        return cast(
-            Entry,
-            pykeepass.PyKeePass(self.output, password=__MASTER_PASS__).find_entries(
-                title="example", first=True
-            ),
-        )
+        env = {"BW_SESSION": session} if session is not None else {}
+        with patch.dict(os.environ, env):
+            return self.convert_captured(path, include_attachments=include)
 
     def test_custom_fields_json_and_zip(self):
         for path in (self.write_json(), self.write_zip()):
@@ -1067,6 +845,23 @@ class FieldsAndAttachmentsTest(unittest.TestCase):
         attachment = self.entry().attachments[0]
         self.assertEqual(attachment.filename, "test.bin")
         self.assertEqual(attachment.data, b"attachment data")
+
+    def test_zip_data_json_bom_and_missing_data(self):
+        path = os.path.join(self.temp.name, "input.zip")
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(
+                "data.json", b"\xef\xbb\xbf" + json.dumps(self.vault).encode()
+            )
+        self.assertEqual(convert.parse_input_json(path), self.vault)
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("other", "data")
+        with (
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            self.assertRaises(SystemExit) as result,
+        ):
+            convert.parse_input_json(path)
+        self.assertEqual(result.exception.code, 1)
+        self.assertIn("ZIP export does not contain data.json", stderr.getvalue())
 
     def test_attachment_metadata_is_preserved_in_json_and_zip(self):
         metadata = [
@@ -1279,7 +1074,7 @@ class FieldsAndAttachmentsTest(unittest.TestCase):
         self.assertEqual(status, 0, warning)
         self.assertNotIn("could not be matched", warning)
         self.assertEqual(bw.call_count, 3)
-        database = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+        database = self.database()
         for username, expected in live_files.items():
             entry = cast(Entry, database.find_entries(username=username, first=True))
             self.assertCountEqual([a.filename for a in entry.attachments], expected)
@@ -1332,7 +1127,7 @@ class FieldsAndAttachmentsTest(unittest.TestCase):
                 status, warning = self.run_convert(path, include=True)
                 self.assertEqual(status, 2)
                 self.assertIn("could not be matched uniquely", warning)
-                database = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+                database = self.database()
                 entries = database.entries
                 assert entries is not None
                 self.assertTrue(all(not entry.attachments for entry in entries))
@@ -1384,7 +1179,7 @@ class FieldsAndAttachmentsTest(unittest.TestCase):
             status, warning = self.run_convert(path, include=True)
         self.assertEqual(status, 2)
         self.assertIn("could not be matched uniquely", warning)
-        database = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+        database = self.database()
         entries = database.entries
         assert entries is not None
         self.assertTrue(all(not entry.attachments for entry in entries))
@@ -1462,7 +1257,7 @@ class FieldsAndAttachmentsTest(unittest.TestCase):
                 }
             )
         self.assertEqual(status, 0)
-        database = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+        database = self.database()
         patched = cast(Entry, database.find_entries(title="patch", first=True))
         self.assertEqual(patched.attachments[0].filename, "patch.bin")
         self.assertEqual(patched.attachments[0].data, b"patch data")
@@ -1506,11 +1301,9 @@ class FieldsAndAttachmentsTest(unittest.TestCase):
         self.assertEqual(self.entry().username, "user")
 
 
-class LiveAttachmentExportTest(unittest.TestCase):
+class LiveAttachmentExportTest(ConversionTestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.output = os.path.join(self.temp.name, "output.kdbx")
+        super().setUp()
         self.json_output = os.path.join(self.temp.name, "output.json")
         self.items = [
             {
@@ -1547,35 +1340,21 @@ class LiveAttachmentExportTest(unittest.TestCase):
             self.assertNotIn("--raw", command)
             self.zip_path = command[command.index("--output") + 1]
             zip_item = dict(self.items[0], name="exported name")
-            with zipfile.ZipFile(self.zip_path, "w") as archive:
-                archive.writestr(
-                    "data.json",
-                    json.dumps(
-                        {"encrypted": False, "folders": [], "items": [zip_item]}
-                    ),
-                )
-                archive.writestr("attachments/exported name/file.bin", b"attachment")
+            self.write_zip_export(
+                self.zip_path,
+                {"encrypted": False, "folders": [], "items": [zip_item]},
+                {"attachments/exported name/file.bin": b"attachment"},
+            )
             return subprocess.CompletedProcess(command, 0, "")
         self.fail(f"Unexpected command: {command}")
 
     def convert_live(self, include, sync=False):
-        with (
-            patch.dict(os.environ, {"BITWARDEN_PASS": __MASTER_PASS__}, clear=True),
-            patch("sys.stderr", new_callable=io.StringIO) as stderr,
-            patch(
-                "bitwarden_to_keepass.convert.subprocess.run", side_effect=self.run_bw
-            ),
+        with patch(
+            "bitwarden_to_keepass.convert.subprocess.run", side_effect=self.run_bw
         ):
-            status = convert.convert(
-                {
-                    "input": None,
-                    "output": self.output,
-                    "sync": sync,
-                    "json": self.json_output,
-                    "include_attachments": include,
-                }
+            return self.convert_captured(
+                None, sync=sync, json=self.json_output, include_attachments=include
             )
-        return status, stderr.getvalue()
 
     def test_live_zip_import_preserves_other_items_and_warns_about_missing_files(self):
         status, warnings = self.convert_live(include=True, sync=True)
@@ -1586,7 +1365,7 @@ class LiveAttachmentExportTest(unittest.TestCase):
         self.assertLess(commands.index("sync"), commands.index("export"))
         assert self.zip_path is not None
         self.assertFalse(os.path.exists(self.zip_path))
-        database = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+        database = self.database()
         personal = cast(Entry, database.find_entries(title="personal", first=True))
         shared = cast(Entry, database.find_entries(title="shared", first=True))
         self.assertEqual(personal.attachments[0].data, b"attachment")
@@ -1618,7 +1397,6 @@ class LiveAttachmentExportTest(unittest.TestCase):
             return original_run(command, **kwargs)
 
         with (
-            patch.dict(os.environ, {"BITWARDEN_PASS": __MASTER_PASS__}, clear=True),
             patch("sys.stderr", new_callable=io.StringIO) as stderr,
             patch(
                 "bitwarden_to_keepass.convert.subprocess.run", side_effect=fail_export
@@ -1636,6 +1414,58 @@ class LiveAttachmentExportTest(unittest.TestCase):
             )
         self.assertEqual(result.exception.code, 1)
         self.assertIn("Failed to export", stderr.getvalue())
+        assert self.zip_path is not None
+        self.assertFalse(os.path.exists(self.zip_path))
+
+    def test_failed_entry_import_cleans_up_temporary_zip(self):
+        with (
+            patch(
+                "bitwarden_to_keepass.convert.KeePassConvert.items_to_entries",
+                side_effect=RuntimeError("import failed"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "import failed"),
+        ):
+            self.convert_live(include=True)
+        assert self.zip_path is not None
+        self.assertFalse(os.path.exists(self.zip_path))
+
+    def test_duplicate_zip_ids_do_not_attach_to_live_items(self):
+        original_run = self.run_bw
+
+        def duplicate_export(command, **kwargs):
+            result = original_run(command, **kwargs)
+            if command[1] == "export":
+                assert self.zip_path is not None
+                first = dict(self.items[0], name="exported name")
+                duplicate = dict(first, name="duplicate")
+                self.write_zip_export(
+                    self.zip_path,
+                    {"encrypted": False, "folders": [], "items": [first, duplicate]},
+                    {"attachments/exported name/file.bin": b"secret"},
+                )
+            return result
+
+        with (
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            patch(
+                "bitwarden_to_keepass.convert.subprocess.run",
+                side_effect=duplicate_export,
+            ),
+        ):
+            status = convert.convert(
+                {
+                    "input": None,
+                    "output": self.output,
+                    "sync": False,
+                    "json": "",
+                    "include_attachments": True,
+                }
+            )
+        self.assertEqual(status, 2)
+        self.assertIn("could not be matched by item ID", stderr.getvalue())
+        database = self.database()
+        entry = cast(Entry, database.find_entries(title="personal", first=True))
+        self.assertEqual(entry.attachments, [])
         assert self.zip_path is not None
         self.assertFalse(os.path.exists(self.zip_path))
 
@@ -1714,16 +1544,13 @@ class PatchOutputValidationTest(unittest.TestCase):
                         self.assertEqual(handle.read(), b"original patch")
 
 
-class PatchTest(unittest.TestCase):
+class PatchTest(ConversionTestCase):
     """Test if convert.py can handle patching a database"""
 
     def setUp(self):
-        os.environ.pop("BW_PASSWORD", None)
-        os.environ["BITWARDEN_PASS"] = __MASTER_PASS__
+        super().setUp()
         os.environ["PATCH_PASS"] = __MASTER_PASS__
-
-        _, self.output = tempfile.mkstemp()
-        _, self.patch_kdbx = tempfile.mkstemp()
+        self.patch_kdbx = os.path.join(self.temp.name, "patch.kdbx")
 
     @patch("getpass.getpass", create=True)
     def test_convert(self, getpass_func):
@@ -1731,37 +1558,20 @@ class PatchTest(unittest.TestCase):
         getpass_func.return_value = __MASTER_PASS__
 
         # 1. Create the patch database
-        patch_input_file = os.path.join(
-            os.path.dirname(__file__), "resources", "test_patch.json"
-        )
-        convert.convert(
-            {
-                "sync": False,
-                "input": patch_input_file,
-                "output": self.patch_kdbx,
-                "json": "",
-                "replace": True,
-            }
+        self.convert_file(
+            self.resource("test_patch.json"), output=self.patch_kdbx, replace=True
         )
 
         # 2. Run the main conversion with the patch
-        main_input_file = os.path.join(
-            os.path.dirname(__file__), "resources", "test.json"
-        )
-        convert.convert(
-            {
-                "sync": False,
-                "input": main_input_file,
-                "output": self.output,
-                "json": "",
-                "patch": self.patch_kdbx,
-                "patch_password_env": "PATCH_PASS",
-                "replace": True,
-            }
+        self.convert_file(
+            self.resource("test.json"),
+            patch=self.patch_kdbx,
+            patch_password_env="PATCH_PASS",
+            replace=True,
         )
 
         # 3. Validate contents
-        kpo = pykeepass.PyKeePass(self.output, password=__MASTER_PASS__)
+        kpo = self.database()
 
         # Check that the new group "folder3" was created
         folder3 = kpo.find_groups(name="folder3", first=True)
@@ -1794,12 +1604,6 @@ class PatchTest(unittest.TestCase):
 
         # Check that the original entries are still there, plus the new ones
         self.assertEqual(len(kpo.entries), 8)  # 5 original + 3 new
-
-    def tearDown(self):
-        if os.path.exists(self.output):
-            os.unlink(self.output)
-        if os.path.exists(self.patch_kdbx):
-            os.unlink(self.patch_kdbx)
 
 
 ##

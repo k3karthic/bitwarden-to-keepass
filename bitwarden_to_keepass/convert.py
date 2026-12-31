@@ -18,6 +18,7 @@ import tempfile
 import uuid
 import zipfile
 from collections import Counter
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 
@@ -937,16 +938,15 @@ def parse_input_json(filename):
     if filename == "-":
         input_str = sys.stdin.read()
     elif zipfile.is_zipfile(os.path.expanduser(filename)):
-        with zipfile.ZipFile(os.path.expanduser(filename)) as archive:
-            try:
-                input_str = archive.read("data.json").decode("utf-8-sig")
-            except KeyError:
-                print("ZIP export does not contain data.json.", file=sys.stderr)
-                sys.exit(1)
+        return ZipExport(filename).read_vault()
     else:
         with open(os.path.expanduser(filename), "r", encoding="utf-8") as fname:
             input_str = fname.read()
 
+    return parse_vault_json(input_str)
+
+
+def parse_vault_json(input_str):
     try:
         vault = json.loads(input_str)
         if vault["encrypted"] is True:
@@ -957,6 +957,43 @@ def parse_input_json(filename):
         sys.exit(1)
 
     return vault
+
+
+VAULT_JSON_KEYS = frozenset({"encrypted", "folders", "items"})
+FOLDER_JSON_KEYS = frozenset({"id", "name"})
+ITEM_JSON_KEYS = frozenset(
+    {
+        "name",
+        "id",
+        "type",
+        "favorite",
+        "folderId",
+        "organizationId",
+        "collectionIds",
+        "creationDate",
+        "revisionDate",
+        "reprompt",
+        "notes",
+        "fields",
+        "attachments",
+        "passwordHistory",
+    }
+)
+ITEM_TYPE_JSON_KEYS = {1: {"login"}, 3: {"card"}, 4: {"identity"}, 5: {"sshKey"}}
+FIELD_JSON_KEYS = frozenset({"name", "type", "value", "linkedId"})
+LOGIN_JSON_KEYS = frozenset(
+    {
+        "uris",
+        "username",
+        "password",
+        "totp",
+        "fido2Credentials",
+        "httpAuthenticationEnabled",
+        "passwordRevisionDate",
+    }
+)
+URI_JSON_KEYS = frozenset({"uri"})
+SSH_KEY_JSON_KEYS = frozenset({"privateKey", "publicKey", "keyFingerprint"})
 
 
 def has_json_value(value):
@@ -976,11 +1013,11 @@ def unread_json_keys(vault):
             if has_json_value(obj[key]):
                 paths.add(f"{path}.{key}")
 
-    check(vault, {"encrypted", "folders", "items"}, "$")
+    check(vault, VAULT_JSON_KEYS, "$")
     for folder in vault.get("folders") or []:
         check(
             folder,
-            {"id", "name"}
+            FOLDER_JSON_KEYS
             | (
                 {"object"} if folder.get("object") in ("folder", "my-folder") else set()
             ),
@@ -989,169 +1026,181 @@ def unread_json_keys(vault):
     for item in vault.get("items") or []:
         check(
             item,
-            {
-                "name",
-                "id",
-                "type",
-                "favorite",
-                "folderId",
-                "organizationId",
-                "collectionIds",
-                "creationDate",
-                "revisionDate",
-                "reprompt",
-                "notes",
-                "fields",
-                "attachments",
-                "passwordHistory",
-            }
+            ITEM_JSON_KEYS
             | ({"object"} if item.get("object") == "item" else set())
-            | {1: {"login"}, 3: {"card"}, 4: {"identity"}, 5: {"sshKey"}}.get(
-                item.get("type"), set()
-            ),
+            | ITEM_TYPE_JSON_KEYS.get(item.get("type"), set()),
             "$.items[]",
         )
         for field in item.get("fields") or []:
-            check(field, {"name", "type", "value", "linkedId"}, "$.items[].fields[]")
+            check(field, FIELD_JSON_KEYS, "$.items[].fields[]")
             if has_json_value(field.get("linkedId")) and field.get("type") != 3:
                 paths.add("$.items[].fields[].linkedId")
         if item.get("type") == 1:
             login = item.get("login") or {}
-            check(
-                login,
-                {
-                    "uris",
-                    "username",
-                    "password",
-                    "totp",
-                    "fido2Credentials",
-                    "httpAuthenticationEnabled",
-                    "passwordRevisionDate",
-                },
-                "$.items[].login",
-            )
+            check(login, LOGIN_JSON_KEYS, "$.items[].login")
             for uri in login.get("uris") or []:
-                check(uri, {"uri"}, "$.items[].login.uris[]")
+                check(uri, URI_JSON_KEYS, "$.items[].login.uris[]")
         if item.get("type") == 5:
             check(
                 item.get("sshKey"),
-                {"privateKey", "publicKey", "keyFingerprint"},
+                SSH_KEY_JSON_KEYS,
                 "$.items[].sshKey",
             )
     return paths
 
 
-def load_zip_attachments(filename, items, include, warnings, bw_vault):
-    """Match archive attachments by item name without extracting archive paths."""
-    attachments = {}
-    names = {}
-    for index, item in enumerate(items):
-        names.setdefault(item["name"], []).append(index)
+class ZipExport:
+    """Read ZIP exports and match their attachments to vault items."""
 
-    directories = {}
-    with zipfile.ZipFile(os.path.expanduser(filename)) as archive:
-        for info in archive.infolist():
-            if info.is_dir() or info.filename == "data.json":
-                continue
-            if not info.filename.startswith("attachments/"):
-                warnings.add("Unrecognized files in the ZIP export were not imported.")
-                continue
-            if not include:
-                continue
-            relative = info.filename[len("attachments/") :]
-            item_name, separator, attachment_name = relative.rpartition("/")
-            if not separator or not attachment_name:
+    def __init__(self, filename):
+        self.filename = os.path.expanduser(filename)
+
+    @classmethod
+    @contextmanager
+    def from_live(cls, bw_vault):
+        with tempfile.TemporaryDirectory(prefix="bw2kp-") as temp_dir:
+            zip_path = os.path.join(temp_dir, "vault.zip")
+            print("Exporting attachments from Bitwarden...")
+            bw_vault.export_zip(zip_path)
+            yield cls(zip_path)
+
+    def read_vault(self):
+        with zipfile.ZipFile(self.filename) as archive:
+            try:
+                input_str = archive.read("data.json").decode("utf-8-sig")
+            except KeyError:
+                print("ZIP export does not contain data.json.", file=sys.stderr)
+                sys.exit(1)
+        return parse_vault_json(input_str)
+
+    def import_local(self, kp_db, items, include, warnings, bw_vault):
+        attachments = self.match_attachments(items, include, warnings, bw_vault)
+        if include:
+            self.verify_metadata(items, attachments, warnings)
+        kp_db.items_to_entries(items, attachments, warnings)
+
+    def index_attachments(self, include, warnings):
+        directories = {}
+        with zipfile.ZipFile(self.filename) as archive:
+            for info in archive.infolist():
+                if info.is_dir() or info.filename == "data.json":
+                    continue
+                if not info.filename.startswith("attachments/"):
+                    warnings.add(
+                        "Unrecognized files in the ZIP export were not imported."
+                    )
+                    continue
+                if not include:
+                    continue
+                relative = info.filename[len("attachments/") :]
+                item_name, separator, attachment_name = relative.rpartition("/")
+                if not separator or not attachment_name:
+                    warnings.add(
+                        "Some ZIP attachments could not be matched uniquely to an item."
+                    )
+                else:
+                    directories.setdefault(item_name, []).append(
+                        (info, attachment_name)
+                    )
+        return directories
+
+    def match_attachments(self, items, include, warnings, bw_vault):
+        """Match archive attachments by item name without extracting archive paths."""
+        attachments = {}
+        names = {}
+        for index, item in enumerate(items):
+            names.setdefault(item["name"], []).append(index)
+        directories = self.index_attachments(include, warnings)
+
+        candidates = {}
+        for directory in directories:
+            matches = set(names.get(directory, []))
+            base, separator, suffix = directory.rpartition("_")
+            if separator and suffix.isascii() and suffix.isdigit() and int(suffix) > 0:
+                matches.update(names.get(base, []))
+            candidates[directory] = matches
+
+        ambiguous = {
+            index
+            for matches in candidates.values()
+            if len(matches) > 1
+            for index in matches
+        }
+        metadata = {}
+        for index in ambiguous:
+            item_id = items[index].get("id")
+            metadata[index] = (
+                bw_vault.attachment_filenames(item_id)
+                if isinstance(item_id, str) and item_id
+                else None
+            )
+        if any(value is None for value in metadata.values()):
+            warnings.add(
+                "Could not read live Bitwarden attachment metadata; "
+                "check item IDs and the BW_SESSION environment variable."
+            )
+
+        possible = {}
+        for directory, matches in candidates.items():
+            if len(matches) > 1 and all(
+                metadata[index] is not None for index in matches
+            ):
+                filenames = Counter(name for _, name in directories[directory])
+                possible[directory] = {
+                    index for index in matches if metadata[index] == filenames
+                }
+            else:
+                possible[directory] = matches
+
+        occurrences = Counter(
+            index for matches in possible.values() for index in matches
+        )
+        for directory, files in directories.items():
+            matches = possible[directory]
+            if len(matches) != 1 or occurrences[next(iter(matches))] != 1:
                 warnings.add(
                     "Some ZIP attachments could not be matched uniquely to an item."
                 )
-            else:
-                directories.setdefault(item_name, []).append((info, attachment_name))
+                continue
+            index = next(iter(matches))
+            attachments[index] = [(self.filename, info, name) for info, name in files]
+        return attachments
 
-    candidates = {}
-    for directory in directories:
-        matches = set(names.get(directory, []))
-        base, separator, suffix = directory.rpartition("_")
-        if separator and suffix.isascii() and suffix.isdigit() and int(suffix) > 0:
-            matches.update(names.get(base, []))
-        candidates[directory] = matches
+    @staticmethod
+    def verify_metadata(items, attachments, warnings):
+        """Warn when provided attachment metadata does not match imported ZIP files."""
+        for index, item in enumerate(items):
+            metadata = item.get("attachments")
+            if metadata is None:
+                continue
+            if not isinstance(metadata, list) or any(
+                not isinstance(attachment, dict)
+                or not isinstance(attachment.get("fileName"), str)
+                for attachment in metadata
+            ):
+                warnings.add("Some ZIP attachment metadata could not be verified.")
+                continue
+            expected = Counter(attachment["fileName"] for attachment in metadata)
+            actual = Counter(name for _, _, name in attachments.get(index, []))
+            if expected != actual:
+                warnings.add("Some ZIP attachments do not match their metadata.")
 
-    ambiguous = {
-        index
-        for matches in candidates.values()
-        if len(matches) > 1
-        for index in matches
-    }
-    metadata = {}
-    for index in ambiguous:
-        item_id = items[index].get("id")
-        metadata[index] = (
-            bw_vault.attachment_filenames(item_id)
-            if isinstance(item_id, str) and item_id
-            else None
-        )
-    if any(value is None for value in metadata.values()):
-        warnings.add(
-            "Could not read live Bitwarden attachment metadata; "
-            "check item IDs and the BW_SESSION environment variable."
-        )
-
-    possible = {}
-    for directory, matches in candidates.items():
-        if len(matches) > 1 and all(metadata[index] is not None for index in matches):
-            filenames = Counter(name for _, name in directories[directory])
-            possible[directory] = {
-                index for index in matches if metadata[index] == filenames
-            }
-        else:
-            possible[directory] = matches
-
-    occurrences = Counter(index for matches in possible.values() for index in matches)
-    for directory, files in directories.items():
-        matches = possible[directory]
-        if len(matches) != 1 or occurrences[next(iter(matches))] != 1:
-            warnings.add(
-                "Some ZIP attachments could not be matched uniquely to an item."
+    @classmethod
+    def import_live(cls, kp_db, bw_vault, items, warnings):
+        """Use ZIP item IDs to associate exported attachments with live items."""
+        with cls.from_live(bw_vault) as zip_export:
+            zip_items = zip_export.read_vault()["items"]
+            zip_attachments = zip_export.match_attachments(
+                zip_items, True, warnings, bw_vault
             )
-            continue
-        index = next(iter(matches))
-        attachments[index] = [
-            (os.path.expanduser(filename), info, name) for info, name in files
-        ]
-    return attachments
+            attachments = cls.match_live_items(
+                zip_items, zip_attachments, items, warnings
+            )
+            cls.verify_live_metadata(items, attachments, warnings)
+            kp_db.items_to_entries(items, attachments, warnings)
 
-
-def verify_zip_attachment_metadata(items, attachments, warnings):
-    """Warn when provided attachment metadata does not match imported ZIP files."""
-    for index, item in enumerate(items):
-        metadata = item.get("attachments")
-        if metadata is None:
-            continue
-        if not isinstance(metadata, list) or any(
-            not isinstance(attachment, dict)
-            or not isinstance(attachment.get("fileName"), str)
-            for attachment in metadata
-        ):
-            warnings.add("Some ZIP attachment metadata could not be verified.")
-            continue
-        expected = Counter(attachment["fileName"] for attachment in metadata)
-        actual = Counter(name for _, _, name in attachments.get(index, []))
-        if expected != actual:
-            warnings.add("Some ZIP attachments do not match their metadata.")
-
-
-def import_live_attachments(kp_db, bw_vault, items, warnings):
-    """Use ZIP item IDs to associate exported attachments with live items."""
-    with tempfile.TemporaryDirectory(prefix="bw2kp-") as temp_dir:
-        zip_path = os.path.join(temp_dir, "vault.zip")
-        print("Exporting attachments from Bitwarden...")
-        bw_vault.export_zip(zip_path)
-        zip_vault = parse_input_json(zip_path)
-        assert zip_vault is not None
-        zip_items = zip_vault["items"]
-        zip_attachments = load_zip_attachments(
-            zip_path, zip_items, True, warnings, bw_vault
-        )
-
+    @staticmethod
+    def match_live_items(zip_items, zip_attachments, items, warnings):
         live_ids = Counter(item.get("id") for item in items if item.get("id"))
         zip_ids = Counter(item.get("id") for item in zip_items if item.get("id"))
         live_indices = {
@@ -1174,7 +1223,10 @@ def import_live_attachments(kp_db, bw_vault, items, warnings):
             for item in zip_items
         ):
             warnings.add("Some ZIP items could not be matched to the live vault.")
+        return attachments
 
+    @staticmethod
+    def verify_live_metadata(items, attachments, warnings):
         for index, item in enumerate(items):
             if "attachments" not in item:
                 warnings.add("Some live attachment metadata could not be verified.")
@@ -1195,8 +1247,6 @@ def import_live_attachments(kp_db, bw_vault, items, warnings):
                 warnings.add(
                     "Some live vault attachments were not found in the ZIP export."
                 )
-
-        kp_db.items_to_entries(items, attachments, warnings)
 
 
 def validate_patch_output(patch_path, output_path):
@@ -1304,25 +1354,18 @@ def convert(params):
     )
     if unread:
         warnings.add("Unread JSON keys: " + ", ".join(sorted(unread)))
-    attachments = {}
     if (
         input_path
         and input_path != "-"
         and zipfile.is_zipfile(os.path.expanduser(input_path))
     ):
-        attachments = load_zip_attachments(
-            input_path,
-            items,
-            params.get("include_attachments", False),
-            warnings,
-            bw_vault,
+        ZipExport(input_path).import_local(
+            kp_db, items, params.get("include_attachments", False), warnings, bw_vault
         )
-        if params.get("include_attachments"):
-            verify_zip_attachment_metadata(items, attachments, warnings)
-    if input_path is None and params.get("include_attachments"):
-        import_live_attachments(kp_db, bw_vault, items, warnings)
+    elif input_path is None and params.get("include_attachments"):
+        ZipExport.import_live(kp_db, bw_vault, items, warnings)
     else:
-        kp_db.items_to_entries(items, attachments, warnings)
+        kp_db.items_to_entries(items, {}, warnings)
 
     print("")
 
