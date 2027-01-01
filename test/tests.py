@@ -949,6 +949,11 @@ class FieldsAndAttachmentsTest(ConversionTestCase):
         self.assertNotIn("Unread JSON keys", warning)
         self.assertNotIn("incomplete", warning)
 
+    def test_secure_note_does_not_warn(self):
+        self.vault["items"] = [{"name": "n", "type": 2, "secureNote": {"type": 0}}]
+        status, warning = self.run_convert(self.write_json())
+        self.assertEqual(status, 0, warning)
+
     def test_false_zero_and_populated_unread_values_are_reported(self):
         item = self.vault["items"][0]
         item.update(

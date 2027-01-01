@@ -977,6 +977,7 @@ ITEM_JSON_KEYS = frozenset(
         "fields",
         "attachments",
         "passwordHistory",
+        "secureNote",
     }
 )
 ITEM_TYPE_JSON_KEYS = {1: {"login"}, 3: {"card"}, 4: {"identity"}, 5: {"sshKey"}}
