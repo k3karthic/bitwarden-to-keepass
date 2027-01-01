@@ -822,6 +822,15 @@ class FieldsAndAttachmentsTest(ConversionTestCase):
             self.assertEqual(json.loads(value), expected)
             self.assertTrue(entry.is_custom_property_protected(name))
 
+    def test_nested_folders_with_the_same_name(self):
+        names = ["A/Shared", "B/Shared", "A"]
+        self.vault["folders"] = [{"id": i, "name": i} for i in names]
+        self.vault["items"] = [{"name": i, "type": 2, "folderId": i} for i in names]
+        self.run_convert(self.write_json())
+        for name in names:
+            entry = self.entry(f"{name} - Secure Note")
+            self.assertEqual(entry.group.path, name.split("/"))
+
     def test_property_overwrite_preserves_requested_encoding_and_protection(self):
         db = pykeepass.create_database(self.output, password=__MASTER_PASS__)
         entry = db.add_entry(db.root_group, "entry", "", "")

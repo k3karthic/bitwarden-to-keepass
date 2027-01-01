@@ -637,16 +637,17 @@ class KeePassConvert:
 
             group = None
             parent = self.kp_db.root_group
+            path = ()
             for name in names:
                 if name == "No Folder":
                     group = self.kp_db.root_group
                     break
 
-                if name not in groups_dict:
-                    group = self.kp_db.add_group(parent, name)
-                    groups_dict[name] = group
+                path += (name,)
+                if path not in groups_dict:
+                    groups_dict[path] = self.kp_db.add_group(parent, name)
 
-                parent = groups_dict[name]
+                group = parent = groups_dict[path]
 
             groups_dict[folder["id"]] = group
 
