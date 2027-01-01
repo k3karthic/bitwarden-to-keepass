@@ -12,6 +12,7 @@ import base64
 import getpass
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1249,6 +1250,17 @@ class ZipExport:
                 )
 
 
+def remove_control_characters(value):
+    """Remove control characters, which KeePass cannot store"""
+    if isinstance(value, str):
+        return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value)
+    if isinstance(value, list):
+        return [remove_control_characters(i) for i in value]
+    if isinstance(value, dict):
+        return {i: remove_control_characters(j) for i, j in value.items()}
+    return value
+
+
 def validate_patch_output(patch_path, output_path):
     if not patch_path:
         return
@@ -1343,12 +1355,16 @@ def convert(params):
         bw_vault.sync()
 
     print("Fetching folders...")
-    folders = bw_vault.fetch_bitwarden_folders()
+    folders = remove_control_characters(bw_vault.fetch_bitwarden_folders())
     kp_db.folders_to_groups(folders)
 
     print("Fetching items...")
-    items = bw_vault.fetch_bitwarden_items()
+    original_items = bw_vault.fetch_bitwarden_items()
+    items = remove_control_characters(original_items)
     warnings = set()
+    changed = [i["name"] for i, j in zip(items, original_items) if i != j]
+    if changed:
+        warnings.add("Removed control characters from: " + ", ".join(changed))
     unread = unread_json_keys(
         vault if vault is not None else {"folders": folders, "items": items}
     )

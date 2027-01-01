@@ -832,6 +832,16 @@ class FieldsAndAttachmentsTest(ConversionTestCase):
         self.assertFalse(entry.is_custom_property_protected("property"))
         self.assertNotIn("property (1)", entry.custom_properties)
 
+    def test_control_characters_are_removed(self):
+        item = self.vault["items"][0]
+        item["notes"] = "line 1\n\tline\x10 2"
+        item["login"]["password"] = "pass\x00word"
+        status, warning = self.run_convert(self.write_json())
+        self.assertEqual(status, 2)
+        self.assertIn("Removed control characters from: example", warning)
+        self.assertEqual(self.entry().notes, "line 1\n\tline 2")
+        self.assertEqual(self.entry().password, "password")
+
     def test_attachment_opt_in(self):
         path = self.write_zip({"attachments/example/test.bin": b"attachment data"})
         status, warning = self.run_convert(path)
