@@ -266,7 +266,7 @@ class ExportTest(ConversionTestCase):
 
 
 class NoFolderTest(ConversionTestCase):
-    """Test if convert.py can handle vault with no folders"""
+    """Test if convert.py can handle vault wit/h no folders"""
 
     def test_convert(self):
         """Entrypoint for test case"""
