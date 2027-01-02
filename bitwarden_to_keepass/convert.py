@@ -917,9 +917,11 @@ class KeePassConvert:
                 added_entry.add_attachment(binary_id, attachment.filename)
             for history_entry in entry.history:
                 # noinspection PyProtectedMember
+                # pykeepass has no public API for copying password history XML elements.
                 copied = deepcopy(history_entry._element)
                 added_entry.save_history()
                 # noinspection PyProtectedMember
+                # pykeepass has no public API for accessing the saved history XML element.
                 placeholder = added_entry.history[-1]._element
                 placeholder.getparent().replace(placeholder, copied)
                 copied_entry = added_entry.history[-1]
