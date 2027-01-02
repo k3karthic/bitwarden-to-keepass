@@ -37,14 +37,14 @@ class AttachmentConversionTest(VaultTestCase):
             archive.writestr(
                 "data.json", b"\xef\xbb\xbf" + json.dumps(self.vault).encode()
             )
-        self.assertEqual(convert.VaultJson.parse_input_json(path), self.vault)
+        self.assertEqual(convert.VaultJsonParser.parse_input_json(path), self.vault)
         with zipfile.ZipFile(path, "w") as archive:
             archive.writestr("other", "data")
         with (
             patch("sys.stderr", new_callable=io.StringIO) as stderr,
             self.assertRaises(SystemExit) as result,
         ):
-            convert.VaultJson.parse_input_json(path)
+            convert.VaultJsonParser.parse_input_json(path)
         self.assertEqual(result.exception.code, 1)
         self.assertIn("ZIP export does not contain data.json", stderr.getvalue())
 
