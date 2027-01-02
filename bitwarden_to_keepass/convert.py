@@ -32,17 +32,6 @@ from pykeepass.entry import reserved_keys
 ##
 
 
-def remove_control_characters(value: Any) -> Any:
-    """Return a copy with characters forbidden by KeePass XML removed."""
-    if isinstance(value, str):
-        return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value)
-    if isinstance(value, list):
-        return [remove_control_characters(item) for item in value]
-    if isinstance(value, dict):
-        return {key: remove_control_characters(item) for key, item in value.items()}
-    return value
-
-
 class BitWarden:
     """Interact with the BitWarden CLI or JSON vault"""
 
@@ -298,6 +287,22 @@ class KeePassConvert:
     def __init__(self, output, password):
         self.kp_db = pykeepass.create_database(output, password=password)
         self.groups = None
+
+    @staticmethod
+    def __remove_control_characters(value: Any) -> Any:
+        """Return a copy with characters forbidden by KeePass XML removed."""
+        if isinstance(value, str):
+            return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value)
+        if isinstance(value, list):
+            return [
+                KeePassConvert.__remove_control_characters(item) for item in value
+            ]
+        if isinstance(value, dict):
+            return {
+                key: KeePassConvert.__remove_control_characters(item)
+                for key, item in value.items()
+            }
+        return value
 
     @staticmethod
     def __convert_login(item):
@@ -645,7 +650,7 @@ class KeePassConvert:
 
         warnings = warnings if warnings is not None else set()
         sanitized_folders = [
-            remove_control_characters(folder) for folder in folders_list
+            self.__remove_control_characters(folder) for folder in folders_list
         ]
         changed_folders = [
             str(sanitized.get("name") or "(unnamed folder)")
@@ -691,7 +696,9 @@ class KeePassConvert:
         warnings = warnings if warnings is not None else set()
         seen_entries = Counter({})
 
-        sanitized_items = [remove_control_characters(item) for item in items_list]
+        sanitized_items = [
+            self.__remove_control_characters(item) for item in items_list
+        ]
         changed_items = [
             str(sanitized.get("name") or "(unnamed item)")
             for item, sanitized in zip(items_list, sanitized_items)
@@ -1456,7 +1463,7 @@ def convert(params):
 ##
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser()
 
     parser.add_argument(
@@ -1523,7 +1530,11 @@ def main():
         help="Environment variable holding the patch kdbx password (default: PATCH_PASS)",
     )
 
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
 
     validate_patch_output(args.patch, args.output)
 
