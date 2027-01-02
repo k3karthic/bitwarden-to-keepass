@@ -37,14 +37,14 @@ class AttachmentConversionTest(VaultTestCase):
             archive.writestr(
                 "data.json", b"\xef\xbb\xbf" + json.dumps(self.vault).encode()
             )
-        self.assertEqual(convert.parse_input_json(path), self.vault)
+        self.assertEqual(convert.VaultJson.parse_input_json(path), self.vault)
         with zipfile.ZipFile(path, "w") as archive:
             archive.writestr("other", "data")
         with (
             patch("sys.stderr", new_callable=io.StringIO) as stderr,
             self.assertRaises(SystemExit) as result,
         ):
-            convert.parse_input_json(path)
+            convert.VaultJson.parse_input_json(path)
         self.assertEqual(result.exception.code, 1)
         self.assertIn("ZIP export does not contain data.json", stderr.getvalue())
 
@@ -303,7 +303,7 @@ class AttachmentConversionTest(VaultTestCase):
                 patch("bitwarden_to_keepass.convert.subprocess.run", side_effect=error),
                 patch("sys.stderr", new_callable=io.StringIO) as stderr,
             ):
-                result = convert.BitWarden(None, "password").attachment_filenames(
+                result = convert.Bitwarden(None, "password").attachment_filenames(
                     "item-id"
                 )
                 self.assertIsNone(result)

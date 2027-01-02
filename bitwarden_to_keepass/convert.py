@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export BitWarden vault to a KeePass database"""
+"""Export Bitwarden vault to a KeePass database"""
 
 # -*- coding: utf-8 -*-
 
@@ -32,8 +32,8 @@ from pykeepass.entry import reserved_keys
 ##
 
 
-class BitWarden:
-    """Interact with the BitWarden CLI or JSON vault"""
+class Bitwarden:
+    """Interact with the Bitwarden CLI or JSON vault"""
 
     BASE64_PREFIXES = ["b64:", "b64."]
 
@@ -133,7 +133,7 @@ class BitWarden:
             sys.exit(1)
 
     def sync(self):
-        """Sync BitWarden vault using cli"""
+        """Sync Bitwarden vault using cli"""
 
         subprocess.run(
             ["bw", "sync"],
@@ -272,7 +272,7 @@ class BitWarden:
 
 
 class KeePassConvert:
-    """Convert BitWarden items to KeePass entries"""
+    """Convert Bitwarden items to KeePass entries"""
 
     ATTACHMENT_METADATA = "BITWARDEN_ATTACHMENTS_METADATA"
     PASSKEY_TAG = "Passkey"
@@ -294,9 +294,7 @@ class KeePassConvert:
         if isinstance(value, str):
             return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value)
         if isinstance(value, list):
-            return [
-                KeePassConvert.__remove_control_characters(item) for item in value
-            ]
+            return [KeePassConvert.__remove_control_characters(item) for item in value]
         if isinstance(value, dict):
             return {
                 key: KeePassConvert.__remove_control_characters(item)
@@ -428,7 +426,7 @@ class KeePassConvert:
         if value is None:
             return b""
 
-        for prefix in BitWarden.BASE64_PREFIXES:
+        for prefix in Bitwarden.BASE64_PREFIXES:
             if value.startswith(prefix):
                 value = value[len(prefix) :]
 
@@ -646,7 +644,7 @@ class KeePassConvert:
             )
 
     def folders_to_groups(self, folders_list, warnings=None):
-        """Create KeePass folder structure based on BitWarden folders"""
+        """Create KeePass folder structure based on Bitwarden folders"""
 
         warnings = warnings if warnings is not None else set()
         sanitized_folders = [
@@ -687,7 +685,7 @@ class KeePassConvert:
         self.groups = groups_dict
 
     def items_to_entries(self, items_list, attachments=None, warnings=None):
-        """Convert BitWarden item to KeePass entry"""
+        """Convert Bitwarden item to KeePass entry"""
 
         if self.groups is None:
             raise Exception("Run folders_to_groups before running items_to_entries")
@@ -763,7 +761,9 @@ class KeePassConvert:
                     for key in ("keyValue", "credentialId", "rpId")
                     if not passkey.get(key)
                 ]
-                if missing and any(has_json_value(value) for value in passkey.values()):
+                if missing and any(
+                    VaultJson.has_json_value(value) for value in passkey.values()
+                ):
                     warnings.add(
                         f"{identifier}: incomplete passkey (missing: "
                         f"{', '.join(missing)}); data was stored as metadata."
@@ -975,129 +975,144 @@ class KeePassConvert:
 
 
 ##
-# Functions
+# JSON and ZIP exports
 ##
 
 
-def parse_input_json(filename):
-    """Parse input json file if provided"""
+class VaultJson:
+    """Parse vault JSON and identify fields not consumed by the converter."""
 
-    if not filename:
-        return None
-
-    if filename == "-":
-        input_str = sys.stdin.read()
-    elif zipfile.is_zipfile(os.path.expanduser(filename)):
-        return ZipExport(filename).read_vault()
-    else:
-        with open(os.path.expanduser(filename), "r", encoding="utf-8") as fname:
-            input_str = fname.read()
-
-    return parse_vault_json(input_str)
-
-
-def parse_vault_json(input_str):
-    try:
-        vault = json.loads(input_str)
-        if vault["encrypted"] is True:
-            print("Unsupported: exported json file is encrypted")
-            sys.exit(-1)
-    except json.decoder.JSONDecodeError as err:
-        print(f"Failed to parse input JSON: {err}", file=sys.stderr)
-        sys.exit(1)
-
-    return vault
-
-
-VAULT_JSON_KEYS = frozenset({"encrypted", "folders", "items"})
-FOLDER_JSON_KEYS = frozenset({"id", "name"})
-ITEM_JSON_KEYS = frozenset(
-    {
-        "name",
-        "id",
-        "type",
-        "favorite",
-        "folderId",
-        "organizationId",
-        "collectionIds",
-        "creationDate",
-        "revisionDate",
-        "reprompt",
-        "notes",
-        "fields",
-        "attachments",
-        "passwordHistory",
-        "secureNote",
-    }
-)
-ITEM_TYPE_JSON_KEYS = {1: {"login"}, 3: {"card"}, 4: {"identity"}, 5: {"sshKey"}}
-FIELD_JSON_KEYS = frozenset({"name", "type", "value", "linkedId"})
-LOGIN_JSON_KEYS = frozenset(
-    {
-        "uris",
-        "username",
-        "password",
-        "totp",
-        "fido2Credentials",
-        "httpAuthenticationEnabled",
-        "passwordRevisionDate",
-    }
-)
-URI_JSON_KEYS = frozenset({"uri"})
-SSH_KEY_JSON_KEYS = frozenset({"privateKey", "publicKey", "keyFingerprint"})
-
-
-def has_json_value(value):
-    return value is not None and (
-        not isinstance(value, (str, list, dict)) or bool(value)
+    VAULT_JSON_KEYS = frozenset({"encrypted", "folders", "items"})
+    FOLDER_JSON_KEYS = frozenset({"id", "name"})
+    ITEM_JSON_KEYS = frozenset(
+        {
+            "name",
+            "id",
+            "type",
+            "favorite",
+            "folderId",
+            "organizationId",
+            "collectionIds",
+            "creationDate",
+            "revisionDate",
+            "reprompt",
+            "notes",
+            "fields",
+            "attachments",
+            "passwordHistory",
+            "secureNote",
+        }
     )
+    ITEM_TYPE_JSON_KEYS = {
+        1: frozenset({"login"}),
+        3: frozenset({"card"}),
+        4: frozenset({"identity"}),
+        5: frozenset({"sshKey"}),
+    }
+    FIELD_JSON_KEYS = frozenset({"name", "type", "value", "linkedId"})
+    LOGIN_JSON_KEYS = frozenset(
+        {
+            "uris",
+            "username",
+            "password",
+            "totp",
+            "fido2Credentials",
+            "httpAuthenticationEnabled",
+            "passwordRevisionDate",
+        }
+    )
+    URI_JSON_KEYS = frozenset({"uri"})
+    SSH_KEY_JSON_KEYS = frozenset({"privateKey", "publicKey", "keyFingerprint"})
 
+    @staticmethod
+    def parse_input_json(filename):
+        """Parse input JSON file if provided"""
 
-def unread_json_keys(vault):
-    """Find non-empty JSON values which are not consumed by the converter."""
-    paths = set()
+        if not filename:
+            return None
 
-    def check(obj, allowed, path):
-        if not isinstance(obj, dict):
-            return
-        for key in obj.keys() - allowed:
-            if has_json_value(obj[key]):
-                paths.add(f"{path}.{key}")
+        input_str = None
+        if filename == "-":
+            input_str = sys.stdin.read()
+        elif zipfile.is_zipfile(os.path.expanduser(filename)):
+            return ZipExport(filename).read_vault()
+        else:
+            with open(os.path.expanduser(filename), "r", encoding="utf-8") as file_handle:
+                input_str = file_handle.read()
 
-    check(vault, VAULT_JSON_KEYS, "$")
-    for folder in vault.get("folders") or []:
-        check(
-            folder,
-            FOLDER_JSON_KEYS
-            | (
-                {"object"} if folder.get("object") in ("folder", "my-folder") else set()
-            ),
-            "$.folders[]",
+        return VaultJson.parse_vault_json(input_str)
+
+    @staticmethod
+    def parse_vault_json(input_str):
+        try:
+            vault = json.loads(input_str)
+            if vault["encrypted"] is True:
+                print("Unsupported: exported json file is encrypted")
+                sys.exit(-1)
+        except json.decoder.JSONDecodeError as err:
+            print(f"Failed to parse input JSON: {err}", file=sys.stderr)
+            sys.exit(1)
+
+        return vault
+
+    @staticmethod
+    def has_json_value(value):
+        return value is not None and (
+            not isinstance(value, (str, list, dict)) or bool(value)
         )
-    for item in vault.get("items") or []:
-        check(
-            item,
-            ITEM_JSON_KEYS
-            | ({"object"} if item.get("object") == "item" else set())
-            | ITEM_TYPE_JSON_KEYS.get(item.get("type"), set()),
-            "$.items[]",
-        )
-        for field in item.get("fields") or []:
-            check(field, FIELD_JSON_KEYS, "$.items[].fields[]")
-            if has_json_value(field.get("linkedId")) and field.get("type") != 3:
-                paths.add("$.items[].fields[].linkedId")
-        if item.get("type") == 1:
-            login = item.get("login") or {}
-            check(login, LOGIN_JSON_KEYS, "$.items[].login")
-            for uri in login.get("uris") or []:
-                check(uri, URI_JSON_KEYS, "$.items[].login.uris[]")
-        if item.get("type") == 5:
+
+    @staticmethod
+    def unread_json_keys(vault):
+        """Find non-empty JSON values which are not consumed by the converter."""
+        paths = set()
+
+        def check(obj, allowed, path):
+            if not isinstance(obj, dict):
+                return
+            for key in obj.keys() - allowed:
+                if VaultJson.has_json_value(obj[key]):
+                    paths.add(f"{path}.{key}")
+
+        check(vault, VaultJson.VAULT_JSON_KEYS, "$")
+
+        for folder in vault.get("folders") or []:
             check(
-                item.get("sshKey"),
-                SSH_KEY_JSON_KEYS,
-                "$.items[].sshKey",
+                folder,
+                VaultJson.FOLDER_JSON_KEYS
+                | (
+                    {"object"}
+                    if folder.get("object") in ("folder", "my-folder")
+                    else set()
+                ),
+                "$.folders[]",
             )
-    return paths
+        for item in vault.get("items") or []:
+            check(
+                item,
+                VaultJson.ITEM_JSON_KEYS
+                | ({"object"} if item.get("object") == "item" else set())
+                | VaultJson.ITEM_TYPE_JSON_KEYS.get(item.get("type"), set()),
+                "$.items[]",
+            )
+            for field in item.get("fields") or []:
+                check(field, VaultJson.FIELD_JSON_KEYS, "$.items[].fields[]")
+                if (
+                    VaultJson.has_json_value(field.get("linkedId"))
+                    and field.get("type") != 3
+                ):
+                    paths.add("$.items[].fields[].linkedId")
+            if item.get("type") == 1:
+                login = item.get("login") or {}
+                check(login, VaultJson.LOGIN_JSON_KEYS, "$.items[].login")
+                for uri in login.get("uris") or []:
+                    check(uri, VaultJson.URI_JSON_KEYS, "$.items[].login.uris[]")
+            if item.get("type") == 5:
+                check(
+                    item.get("sshKey"),
+                    VaultJson.SSH_KEY_JSON_KEYS,
+                    "$.items[].sshKey",
+                )
+        return paths
 
 
 class ZipExport:
@@ -1122,7 +1137,7 @@ class ZipExport:
             except KeyError:
                 print("ZIP export does not contain data.json.", file=sys.stderr)
                 sys.exit(1)
-        return parse_vault_json(input_str)
+        return VaultJson.parse_vault_json(input_str)
 
     def import_local(self, kp_db, items, include, warnings, bw_vault):
         attachments = self.match_attachments(items, include, warnings, bw_vault)
@@ -1379,8 +1394,8 @@ def convert(params):
     print("")
 
     kp_db = KeePassConvert(params["output"], kp_password)
-    vault = parse_input_json(params["input"])
-    bw_vault = BitWarden(vault or None, password)
+    vault = VaultJson.parse_input_json(params["input"])
+    bw_vault = Bitwarden(vault or None, password)
 
     if params.get("input") is None:
         email = os.environ.get("BW_EMAIL")
@@ -1400,7 +1415,7 @@ def convert(params):
 
     print("Fetching items...")
     items = bw_vault.fetch_bitwarden_items()
-    unread = unread_json_keys(
+    unread = VaultJson.unread_json_keys(
         vault if vault is not None else {"folders": folders, "items": items}
     )
     if unread:
@@ -1470,7 +1485,7 @@ def build_parser():
         "-i",
         "--input",
         required=False,
-        help="BitWarden unencrypted JSON or ZIP export. Use '-' for JSON on stdin.",
+        help="Bitwarden unencrypted JSON or ZIP export. Use '-' for JSON on stdin.",
     )
 
     parser.add_argument("-o", "--output", required=True, help="Output kdbx file path")
@@ -1490,7 +1505,7 @@ def build_parser():
         required=False,
         type=str,
         default="",
-        help="Export BitWarden vault as a JSON file",
+        help="Export Bitwarden vault as a JSON file",
     )
 
     parser.add_argument(
@@ -1499,7 +1514,7 @@ def build_parser():
         required=False,
         default=False,
         action="store_true",
-        help="Sync BitWarden vault using cli",
+        help="Sync Bitwarden vault using cli",
     )
 
     parser.add_argument(
