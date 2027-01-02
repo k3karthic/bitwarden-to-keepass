@@ -22,6 +22,7 @@ from collections import Counter
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
+from typing import Any
 
 import pykeepass
 from pykeepass.entry import reserved_keys
@@ -29,6 +30,17 @@ from pykeepass.entry import reserved_keys
 ##
 # Classes
 ##
+
+
+def remove_control_characters(value: Any) -> Any:
+    """Return a copy with characters forbidden by KeePass XML removed."""
+    if isinstance(value, str):
+        return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value)
+    if isinstance(value, list):
+        return [remove_control_characters(item) for item in value]
+    if isinstance(value, dict):
+        return {key: remove_control_characters(item) for key, item in value.items()}
+    return value
 
 
 class BitWarden:
@@ -628,12 +640,27 @@ class KeePassConvert:
                 "but could not be imported into KeePass history."
             )
 
-    def folders_to_groups(self, folders_list):
+    def folders_to_groups(self, folders_list, warnings=None):
         """Create KeePass folder structure based on BitWarden folders"""
+
+        warnings = warnings if warnings is not None else set()
+        sanitized_folders = [
+            remove_control_characters(folder) for folder in folders_list
+        ]
+        changed_folders = [
+            str(sanitized.get("name") or "(unnamed folder)")
+            for folder, sanitized in zip(folders_list, sanitized_folders)
+            if folder != sanitized
+        ]
+        if changed_folders:
+            warnings.add(
+                "Removed XML-incompatible control characters from folders: "
+                + ", ".join(changed_folders)
+            )
 
         groups_dict = {}
 
-        for folder in folders_list:
+        for folder in sanitized_folders:
             names = folder["name"].split("/")
 
             group = None
@@ -662,6 +689,20 @@ class KeePassConvert:
         attachments = attachments or {}
         warnings = warnings if warnings is not None else set()
         seen_entries = Counter({})
+
+        sanitized_items = [remove_control_characters(item) for item in items_list]
+        changed_items = [
+            str(sanitized.get("name") or "(unnamed item)")
+            for item, sanitized in zip(items_list, sanitized_items)
+            if item != sanitized
+        ]
+        if changed_items:
+            warnings.add(
+                "Removed XML-incompatible control characters from items: "
+                + ", ".join(changed_items)
+            )
+
+        items_list = sanitized_items
 
         for item_index, item in enumerate(items_list):
             group_id = "root"
@@ -1250,17 +1291,6 @@ class ZipExport:
                 )
 
 
-def remove_control_characters(value):
-    """Remove control characters, which KeePass cannot store"""
-    if isinstance(value, str):
-        return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value)
-    if isinstance(value, list):
-        return [remove_control_characters(i) for i in value]
-    if isinstance(value, dict):
-        return {i: remove_control_characters(j) for i, j in value.items()}
-    return value
-
-
 def validate_patch_output(patch_path, output_path):
     if not patch_path:
         return
@@ -1354,17 +1384,13 @@ def convert(params):
         print("Syncing vault...")
         bw_vault.sync()
 
+    warnings = set()
     print("Fetching folders...")
-    folders = remove_control_characters(bw_vault.fetch_bitwarden_folders())
-    kp_db.folders_to_groups(folders)
+    folders = bw_vault.fetch_bitwarden_folders()
+    kp_db.folders_to_groups(folders, warnings)
 
     print("Fetching items...")
-    original_items = bw_vault.fetch_bitwarden_items()
-    items = remove_control_characters(original_items)
-    warnings = set()
-    changed = [i["name"] for i, j in zip(items, original_items) if i != j]
-    if changed:
-        warnings.add("Removed control characters from: " + ", ".join(changed))
+    items = bw_vault.fetch_bitwarden_items()
     unread = unread_json_keys(
         vault if vault is not None else {"folders": folders, "items": items}
     )

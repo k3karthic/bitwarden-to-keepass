@@ -775,6 +775,30 @@ class FieldsAndAttachmentsTest(ConversionTestCase):
         with patch.dict(os.environ, env):
             return self.convert_captured(path, include_attachments=include)
 
+    def test_control_characters_are_removed(self):
+        item = self.vault["items"][0]
+        self.vault["folders"] = [{"id": "folder-id", "name": "work\x01"}]
+        item["folderId"] = "folder-id"
+        item["notes"] = "line 1\n\tline\x10 2"
+        item["login"]["password"] = "pass\x00word"
+        item["fields"] = [{"name": "field\x10", "type": 0, "value": "value\x10"}]
+
+        status, warning = self.run_convert(self.write_json())
+
+        self.assertEqual(status, 2)
+        self.assertIn(
+            "Removed XML-incompatible control characters from items: example",
+            warning,
+        )
+        self.assertIn(
+            "Removed XML-incompatible control characters from folders: work",
+            warning,
+        )
+        self.assertEqual(self.entry().notes, "line 1\n\tline 2")
+        self.assertEqual(self.entry().password, "password")
+        self.assertEqual(self.entry().group.name, "work")
+        self.assertEqual(self.entry().get_custom_property("field"), "value")
+
     def test_custom_fields_json_and_zip(self):
         for path in (self.write_json(), self.write_zip()):
             with self.subTest(path=path):
@@ -831,16 +855,6 @@ class FieldsAndAttachmentsTest(ConversionTestCase):
         self.assertEqual(entry.get_custom_property("property"), '{"value": "é"}')
         self.assertFalse(entry.is_custom_property_protected("property"))
         self.assertNotIn("property (1)", entry.custom_properties)
-
-    def test_control_characters_are_removed(self):
-        item = self.vault["items"][0]
-        item["notes"] = "line 1\n\tline\x10 2"
-        item["login"]["password"] = "pass\x00word"
-        status, warning = self.run_convert(self.write_json())
-        self.assertEqual(status, 2)
-        self.assertIn("Removed control characters from: example", warning)
-        self.assertEqual(self.entry().notes, "line 1\n\tline 2")
-        self.assertEqual(self.entry().password, "password")
 
     def test_attachment_opt_in(self):
         path = self.write_zip({"attachments/example/test.bin": b"attachment data"})
