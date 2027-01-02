@@ -143,6 +143,15 @@ class Bitwarden:
             env=self.env,
         )
 
+    @staticmethod
+    def _parse_bitwarden_list_response(output, resource):
+        try:
+            return json.loads(output)
+        except json.decoder.JSONDecodeError as e:
+            print(f"Failed to parse {resource} from Bitwarden: {e}", file=sys.stderr)
+            print(f"Received: {output}", file=sys.stderr)
+            sys.exit(-1)
+
     def fetch_bitwarden_folders(self):
         """List folders from bw cli or provided vault"""
 
@@ -158,13 +167,8 @@ class Bitwarden:
             env=self.env,
         )
 
-        try:
-            self.folders = json.loads(run_out.stdout)
-            return self.folders
-        except json.decoder.JSONDecodeError as e:
-            print(f"Failed to parse folders from Bitwarden: {e}", file=sys.stderr)
-            print(f"Received: {run_out.stdout}", file=sys.stderr)
-            sys.exit(-1)
+        self.folders = self._parse_bitwarden_list_response(run_out.stdout, "folders")
+        return self.folders
 
     def fetch_bitwarden_items(self):
         """List items from bw cli or provided vault"""
@@ -181,13 +185,8 @@ class Bitwarden:
             env=self.env,
         )
 
-        try:
-            self.items = json.loads(run_out.stdout)
-            return self.items
-        except json.decoder.JSONDecodeError as e:
-            print(f"Failed to parse items from Bitwarden: {e}", file=sys.stderr)
-            print(f"Received: {run_out.stdout}", file=sys.stderr)
-            sys.exit(-1)
+        self.items = self._parse_bitwarden_list_response(run_out.stdout, "items")
+        return self.items
 
     def attachment_filenames(self, item_id):
         """Read attachment names for one exact item using an existing CLI session."""
@@ -411,7 +410,7 @@ class KeePassConvert:
         raise Exception(f"Unknown item type: {item_type}")
 
     @classmethod
-    def __get_passkeys(cls, item):
+    def __get_passkeys(cls, item: dict[str, Any]) -> list[dict[str, Any]]:
         """Return Bitwarden FIDO2 credentials for a login item."""
 
         if item.get("type") != 1:
@@ -443,7 +442,7 @@ class KeePassConvert:
         return f"-----BEGIN PRIVATE KEY-----{pem_body}-----END PRIVATE KEY-----"
 
     @classmethod
-    def __bitwarden_credential_id_to_kp(cls, credential_id):
+    def __bitwarden_credential_id_to_kp(cls, credential_id: str | None) -> str:
         """Convert Bitwarden credentialId to KeePassXC format.
 
         Bitwarden exports credentialId as a UUID string (e.g.
@@ -468,7 +467,7 @@ class KeePassConvert:
         return credential_id
 
     @classmethod
-    def __apply_passkey(cls, entry, passkey):
+    def __apply_passkey(cls, entry, passkey: dict[str, Any] | None):
         """Store a Bitwarden passkey using KeePassXC-compatible attributes."""
 
         if not passkey:
@@ -535,7 +534,7 @@ class KeePassConvert:
         url,
         notes,
         otp_value,
-        passkey=None,
+        passkey: dict[str, Any] | None = None,
     ):
         """Add a KeePass entry and attach passkey metadata when present."""
 
@@ -917,8 +916,10 @@ class KeePassConvert:
                 binary_id = self.kp_db.add_binary(attachment.data)
                 added_entry.add_attachment(binary_id, attachment.filename)
             for history_entry in entry.history:
+                # noinspection PyProtectedMember
                 copied = deepcopy(history_entry._element)
                 added_entry.save_history()
+                # noinspection PyProtectedMember
                 placeholder = added_entry.history[-1]._element
                 placeholder.getparent().replace(placeholder, copied)
                 copied_entry = added_entry.history[-1]
@@ -1037,7 +1038,9 @@ class VaultJson:
         elif zipfile.is_zipfile(os.path.expanduser(filename)):
             return ZipExport(filename).read_vault()
         else:
-            with open(os.path.expanduser(filename), "r", encoding="utf-8") as file_handle:
+            with open(
+                os.path.expanduser(filename), "r", encoding="utf-8"
+            ) as file_handle:
                 input_str = file_handle.read()
 
         return VaultJson.parse_vault_json(input_str)
