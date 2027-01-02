@@ -71,7 +71,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.0.4] - 2025-10-19
 ### Changed
-- Change format of OTP in keepass vault is BitWarden only stores the secret (Author: https://github.com/fed1337)
+- Change format of OTP in keepass vault is Bitwarden only stores the secret (Author: https://github.com/fed1337)
 
 ## [1.0.3] - 2025-01-06
 ### Added

@@ -1,10 +1,10 @@
-# Convert BitWarden Vault to KeePass Database (kdbx)
+# Convert Bitwarden Vault to KeePass Database (kdbx)
 
-Python script to convert a [BitWarden][1] Vault into a [KeePass][2] Database (kdbx).
+Python script to convert a [Bitwarden][1] Vault into a [KeePass][2] Database (kdbx).
 
 ## Design
 
-The script reads a BitWarden vault (either remote or a local unencrypted
+The script reads a Bitwarden vault (either remote or a local unencrypted
 Bitwarden JSON or ZIP export).
 
 Folder structure is imported as well as all four [Bitwarden item types][4].
@@ -35,7 +35,7 @@ imported, then their temporary directory is removed.
 
 ### Drawbacks
 
-BitWarden supports many URLs for an entry while [PyKeePass][5] only supports a
+Bitwarden supports many URLs for an entry while [PyKeePass][5] only supports a
 single URL. The script only copies the first URL into the KeePass database. The
 rest are copied into the `notes` field. likewise, for any bitwarden `card` or
 `identity` type entries, the fields (with labels) will be imported into the
@@ -62,7 +62,7 @@ collision.
 Software required to run the script,
 
 * Python 3.10+
-* [BitWarden CLI][3]
+* [Bitwarden CLI][3]
 
 ## Installation
 
@@ -163,7 +163,7 @@ Keepass database will be the same as your Bitwarden password, if not overridden 
 
 ### Non-Interactive
 
-The BitWarden password can be set in `BITWARDEN_PASS` or `BW_PASSWORD`.
+The Bitwarden password can be set in `BITWARDEN_PASS` or `BW_PASSWORD`.
 Set one of them. If both are set, they must match. If `BW_EMAIL` is set and
 neither password variable is set, the script exits instead of prompting.
 If `BW_EMAIL` is also set and the CLI is logged out, the script runs `bw login`. A failed login exits.
@@ -185,7 +185,7 @@ omit if you don't want to replace the output file.
 
 ### Local File
 
-You can use a local JSON or ZIP export (unencrypted) of the BitWarden vault.
+You can use a local JSON or ZIP export (unencrypted) of the Bitwarden vault.
 [Instructions for exporting a vault][7].
 
     $ bw2kp -i <path to vault json> -o <path to output kdbx>
